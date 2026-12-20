@@ -554,6 +554,7 @@ function hashPassword(password: string, salt: string): string {
 }
 
 function verifyPasswordHash(password: string, salt: string, expectedHex: string): boolean {
+  if (!password || !salt || !expectedHex) return false;
   const candidate = Buffer.from(hashPassword(password, salt), 'hex');
   const expected = Buffer.from(expectedHex, 'hex');
   return candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
@@ -583,13 +584,43 @@ function getUserPasswordVersion(user: StoredUser): string {
   return crypto.createHash('sha256').update(user.passwordSalt).digest('hex').slice(0, 12);
 }
 
-function signUserToken(user: StoredUser): string {
+function buildTokenProfileSnapshot(user: StoredUser): UserProfile {
+  const { passwordHash: _ph, passwordSalt: _ps, securityCode: _sc, ...clean } = user;
+  return {
+    id: clean.id,
+    ownerName: clean.ownerName,
+    companyName: clean.companyName,
+    email: clean.email,
+    personalPhone: clean.personalPhone,
+    ...(clean.officePhone ? { officePhone: clean.officePhone } : {}),
+    address: clean.address,
+    businessType: clean.businessType,
+    plan: clean.plan,
+    trialExpiresAt: clean.trialExpiresAt,
+    paymentStatus: clean.paymentStatus,
+    ...(clean.paymentMethod ? { paymentMethod: clean.paymentMethod } : {}),
+    ...(clean.planActivatedAt ? { planActivatedAt: clean.planActivatedAt } : {}),
+    ...(typeof clean.lastPaymentAmount === 'number'
+      ? { lastPaymentAmount: clean.lastPaymentAmount }
+      : {}),
+    ...(clean.lastPaymentReceiptId ? { lastPaymentReceiptId: clean.lastPaymentReceiptId } : {}),
+    consultCallsUsed: clean.consultCallsUsed ?? 0,
+    loginCount: clean.loginCount ?? 0,
+    ...(clean.lastLoginAt ? { lastLoginAt: clean.lastLoginAt } : {}),
+    hasCompletedTour: Boolean(clean.hasCompletedTour),
+    createdAt: clean.createdAt,
+  };
+}
+
+function signUserToken(user: StoredUser, pwvOverride?: string): string {
+  const pwv = pwvOverride ?? (user.passwordSalt ? getUserPasswordVersion(user) : '');
   const payload = Buffer.from(
     JSON.stringify({
       uid: user.id,
-      pwv: getUserPasswordVersion(user),
+      pwv,
       iat: Date.now(),
       nonce: crypto.randomBytes(12).toString('hex'),
+      profile: buildTokenProfileSnapshot(user),
     }),
     'utf-8'
   ).toString('base64url');
@@ -628,35 +659,188 @@ function revokeTokenPersisted(token: string) {
   }
 }
 
-function verifySignedUserToken(token: string): StoredUser | null {
-  if (!token.startsWith('usr.') || isTokenRevoked(token)) return null;
-  const parts = token.split('.');
-  if (parts.length !== 3) return null;
-  const [, payload, sig] = parts;
-  const expectedSig = crypto
-    .createHmac('sha256', RUNTIME_SIGNING_SECRET)
-    .update(payload)
-    .digest('base64url');
-  const sigBuf = Buffer.from(sig);
-  const expectedBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
-      uid?: string;
-      pwv?: string;
-    };
-    if (!parsed.uid) return null;
-    const user = db.users.find((u) => u.id === parsed.uid);
-    if (!user) return null;
-    if (parsed.pwv && parsed.pwv !== getUserPasswordVersion(user)) {
-      return null;
+type TokenAuthFailureCode =
+  | 'missing_auth_header'
+  | 'empty_token'
+  | 'token_revoked'
+  | 'invalid_token_format'
+  | 'signature_mismatch'
+  | 'invalid_token_payload'
+  | 'password_changed'
+  | 'user_not_found';
+
+type TokenAuthResult =
+  | { ok: true; user: StoredUser; token: string; pwv?: string; rehydrated: boolean }
+  | { ok: false; code: TokenAuthFailureCode; error: string };
+
+const VALID_PLAN_IDS: SubscriptionPlanId[] = ['trial', 'murah', 'sedang', 'lengkap'];
+
+function isValidSignedProfile(candidate: unknown, expectedUid: string): candidate is UserProfile {
+  if (!candidate || typeof candidate !== 'object') return false;
+  const p = candidate as Partial<UserProfile>;
+  return (
+    p.id === expectedUid &&
+    typeof p.email === 'string' &&
+    p.email.length > 0 &&
+    typeof p.companyName === 'string' &&
+    typeof p.ownerName === 'string' &&
+    VALID_PLAN_IDS.includes(p.plan as SubscriptionPlanId)
+  );
+}
+
+function syncSignedProfileIntoLocalUser(localUser: StoredUser, signedProfile: UserProfile) {
+  const localTime = localUser.planActivatedAt ? Date.parse(localUser.planActivatedAt) : 0;
+  const signedTime = signedProfile.planActivatedAt ? Date.parse(signedProfile.planActivatedAt) : 0;
+  if (signedTime > localTime && VALID_PLAN_IDS.includes(signedProfile.plan)) {
+    localUser.plan = signedProfile.plan;
+    localUser.paymentStatus = signedProfile.paymentStatus || localUser.paymentStatus;
+    if (signedProfile.paymentMethod) localUser.paymentMethod = signedProfile.paymentMethod;
+    localUser.planActivatedAt = signedProfile.planActivatedAt;
+    if (typeof signedProfile.lastPaymentAmount === 'number') {
+      localUser.lastPaymentAmount = signedProfile.lastPaymentAmount;
     }
-    return user;
-  } catch {
-    return null;
+    if (signedProfile.lastPaymentReceiptId) {
+      localUser.lastPaymentReceiptId = signedProfile.lastPaymentReceiptId;
+    }
   }
+}
+
+function verifyUserTokenDetailed(token: string): TokenAuthResult {
+  if (!token) {
+    return {
+      ok: false,
+      code: 'empty_token',
+      error: 'Token sesi kosong pada header Authorization. Silakan login kembali.',
+    };
+  }
+  if (isTokenRevoked(token)) {
+    return {
+      ok: false,
+      code: 'token_revoked',
+      error: 'Sesi ini sudah dinonaktifkan karena sebelumnya Anda klik Keluar. Silakan login kembali.',
+    };
+  }
+
+  if (token.startsWith('usr.')) {
+    const parts = token.split('.');
+    if (parts.length !== 3 || !parts[1] || !parts[2]) {
+      return {
+        ok: false,
+        code: 'invalid_token_format',
+        error: 'Format token sesi rusak atau tidak lengkap. Silakan login kembali.',
+      };
+    }
+    const [, payload, sig] = parts;
+    const expectedSig = crypto
+      .createHmac('sha256', RUNTIME_SIGNING_SECRET)
+      .update(payload)
+      .digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expectedBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+      return {
+        ok: false,
+        code: 'signature_mismatch',
+        error:
+          'Tanda tangan token tidak cocok dengan SESSION_SECRET server saat ini. Pastikan nilai SESSION_SECRET sama di semua deployment Vercel lalu login ulang.',
+      };
+    }
+
+    let parsed: { uid?: string; pwv?: string; iat?: number; profile?: unknown };
+    try {
+      parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
+        uid?: string;
+        pwv?: string;
+        iat?: number;
+        profile?: unknown;
+      };
+    } catch {
+      return {
+        ok: false,
+        code: 'invalid_token_payload',
+        error: 'Isi token sesi tidak dapat dibaca. Silakan login kembali.',
+      };
+    }
+
+    if (!parsed.uid || typeof parsed.uid !== 'string') {
+      return {
+        ok: false,
+        code: 'invalid_token_payload',
+        error: 'Data ID pengguna tidak ditemukan di dalam token sesi. Silakan login kembali.',
+      };
+    }
+
+    const existingUser = db.users.find((u) => u.id === parsed.uid);
+    if (existingUser) {
+      if (existingUser.passwordSalt && parsed.pwv && parsed.pwv !== getUserPasswordVersion(existingUser)) {
+        return {
+          ok: false,
+          code: 'password_changed',
+          error: 'Password akun telah diperbarui sejak token ini dibuat. Silakan login dengan password terbaru.',
+        };
+      }
+      if (isValidSignedProfile(parsed.profile, parsed.uid)) {
+        syncSignedProfileIntoLocalUser(existingUser, parsed.profile);
+      }
+      return { ok: true, user: existingUser, token, pwv: parsed.pwv, rehydrated: false };
+    }
+
+    // Rehydrate user safely from HMAC-verified token snapshot on cold/different serverless instances
+    if (isValidSignedProfile(parsed.profile, parsed.uid)) {
+      const rehydratedUser: StoredUser = {
+        ...parsed.profile,
+        passwordHash: '',
+        passwordSalt: '',
+        securityCode: '',
+      };
+      db.users.push(rehydratedUser);
+      if (!db.sessions.some((s) => s.token === token)) {
+        db.sessions.push({
+          token,
+          userId: rehydratedUser.id,
+          createdAt: new Date(parsed.iat || Date.now()).toISOString(),
+        });
+      }
+      try {
+        saveDb();
+      } catch {
+        // Ignore read-only filesystem write failures on serverless
+      }
+      return { ok: true, user: rehydratedUser, token, pwv: parsed.pwv, rehydrated: true };
+    }
+
+    return {
+      ok: false,
+      code: 'user_not_found',
+      error:
+        'Data akun belum ditemukan di instance server ini (token lama tanpa snapshot profil). Silakan login ulang sekali untuk memperbarui sesi.',
+    };
+  }
+
+  // Legacy opaque session token fallback (stored locally in db.sessions)
+  const session = db.sessions.find((s) => s.token === token);
+  if (session) {
+    const user = db.users.find((u) => u.id === session.userId);
+    if (user) {
+      return { ok: true, user, token, rehydrated: false };
+    }
+    return {
+      ok: false,
+      code: 'user_not_found',
+      error: 'Data akun untuk token sesi lama tidak ditemukan di server. Silakan login ulang.',
+    };
+  }
+
+  return {
+    ok: false,
+    code: 'invalid_token_format',
+    error: 'Format token sesi tidak dikenali (bukan token Bearer aktif). Silakan login kembali.',
+  };
+}
+
+function verifySignedUserToken(token: string): StoredUser | null {
+  const result = verifyUserTokenDetailed(token);
+  return result.ok ? result.user : null;
 }
 
 const SEDANG_CONSULT_CALL_LIMIT = 5;
@@ -804,20 +988,62 @@ function getConsultationQuota(user: StoredUser) {
   };
 }
 
-function findUserByToken(token: string): StoredUser | null {
-  if (!token || isTokenRevoked(token)) return null;
-  const session = db.sessions.find((s) => s.token === token);
-  if (session) {
-    return db.users.find((u) => u.id === session.userId) ?? null;
+function extractBearerToken(req: express.Request): {
+  ok: true;
+  token: string;
+} | {
+  ok: false;
+  code: 'missing_auth_header' | 'empty_token';
+  error: string;
+} {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !/^Bearer\s+/i.test(authHeader)) {
+    return {
+      ok: false,
+      code: 'missing_auth_header',
+      error: 'Token sesi tidak terkirim ke server (header Authorization Bearer kosong). Silakan login kembali.',
+    };
   }
-  return verifySignedUserToken(token);
+  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  if (!token) {
+    return {
+      ok: false,
+      code: 'empty_token',
+      error: 'Token sesi kosong setelah kata Bearer. Silakan login kembali.',
+    };
+  }
+  return { ok: true, token };
+}
+
+function authenticateRequestDetailed(req: express.Request): TokenAuthResult {
+  const extracted = extractBearerToken(req);
+  if (!extracted.ok) {
+    return extracted;
+  }
+  return verifyUserTokenDetailed(extracted.token);
+}
+
+function logAuthFailure(routeLabel: string, req: express.Request, result: Exclude<TokenAuthResult, { ok: true }>) {
+  const authHeader = req.headers.authorization || '';
+  const rawToken = /^Bearer\s+/i.test(authHeader) ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
+  console.warn(`[auth] ${routeLabel} 401`, {
+    code: result.code,
+    hasAuthHeader: Boolean(authHeader),
+    tokenPrefix: rawToken ? rawToken.slice(0, 6) : '',
+    hasSessionSecretEnv: Boolean(process.env.SESSION_SECRET?.trim()),
+    isVercel: IS_VERCEL,
+    dbUsersCount: db.users.length,
+  });
+}
+
+function findUserByToken(token: string): StoredUser | null {
+  const result = verifyUserTokenDetailed(token);
+  return result.ok ? result.user : null;
 }
 
 function getAuthUser(req: express.Request): StoredUser | null {
-  const authHeader = req.headers.authorization;
-  if (!authHeader?.startsWith('Bearer ')) return null;
-  const token = authHeader.slice(7).trim();
-  return findUserByToken(token);
+  const result = authenticateRequestDetailed(req);
+  return result.ok ? result.user : null;
 }
 
 function findFounderByToken(token: string): FounderSessionRecord | null {
@@ -1064,12 +1290,13 @@ app.post('/api/auth/login', (req, res) => {
 
 // Auth: Me
 app.get('/api/auth/me', (req, res) => {
-  const user = getAuthUser(req);
-  if (!user) {
-    res.status(401).json({ error: 'Sesi tidak valid.' });
+  const auth = authenticateRequestDetailed(req);
+  if (!auth.ok) {
+    logAuthFailure('GET /api/auth/me', req, auth);
+    res.status(401).json({ error: auth.error, code: auth.code });
     return;
   }
-  res.json({ user: sanitizeUser(user) });
+  res.json({ user: sanitizeUser(auth.user) });
 });
 
 // Auth: Logout (revokes only current session token; other logins remain reusable)
@@ -1466,13 +1693,13 @@ app.post('/api/auth/tour-complete', (req, res) => {
 
 // Subscription Payment & Instant Plan Activation (QRIS Barcode Only)
 app.post('/api/subscription/pay', (req, res) => {
-  const authHeader = req.headers.authorization;
-  const activeToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const user = getAuthUser(req);
-  if (!user || !activeToken) {
-    res.status(401).json({ error: 'Sesi login Anda tidak valid. Silakan login kembali terlebih dahulu.' });
+  const auth = authenticateRequestDetailed(req);
+  if (!auth.ok) {
+    logAuthFailure('POST /api/subscription/pay', req, auth);
+    res.status(401).json({ error: auth.error, code: auth.code });
     return;
   }
+  const user = auth.user;
 
   const rawPlan = String(req.body?.plan ?? req.body?.planId ?? '').trim().toLowerCase();
   const validPlans: Exclude<SubscriptionPlanId, 'trial'>[] = ['murah', 'sedang', 'lengkap'];
@@ -1530,6 +1757,16 @@ app.post('/api/subscription/pay', (req, res) => {
 
   const sanitizedUser = sanitizeUser(user);
 
+  // Issue a fresh self-contained signed token containing the newly activated package snapshot
+  const updatedToken = signUserToken(user, auth.pwv);
+  if (!db.sessions.some((s) => s.token === updatedToken)) {
+    db.sessions.push({
+      token: updatedToken,
+      userId: user.id,
+      createdAt: nowIso,
+    });
+  }
+
   // Record Founder activity log (atomically saves DB, broadcasts to Founder WS, and syncs Excel workbook)
   recordAuthActivity({
     userId: user.id,
@@ -1559,7 +1796,7 @@ app.post('/api/subscription/pay', (req, res) => {
     ok: true,
     user: sanitizedUser,
     session: {
-      token: activeToken,
+      token: updatedToken,
       userId: user.id,
       plan: selectedPlan,
       paymentStatus: user.paymentStatus,

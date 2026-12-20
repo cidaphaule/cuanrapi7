@@ -27,7 +27,7 @@ interface PackagesAndConsultationViewProps {
   token: string | null;
   transactions: Transaction[];
   onUserUpdated: (user: UserProfile, nextToken?: string) => void;
-  onRefreshProfile?: () => Promise<UserProfile | null>;
+  onRefreshProfile?: (overrideToken?: string) => Promise<UserProfile | null>;
   onGoToAuth: () => void;
 }
 
@@ -296,8 +296,18 @@ export function PackagesAndConsultationView({
       setPayError('Silakan pilih paket terlebih dahulu sebelum mengonfirmasi pembayaran.');
       return;
     }
-    if (!token || !user) {
-      setPayError('Sesi login Anda tidak ditemukan. Silakan masuk terlebih dahulu.');
+    let activeToken = (token || '').trim();
+    if (!activeToken) {
+      try {
+        activeToken = (localStorage.getItem('cuanrapi_token') || '').trim();
+      } catch {
+        activeToken = '';
+      }
+    }
+    if (!activeToken || !user) {
+      setPayError(
+        'Token sesi aktif tidak ditemukan di perangkat ini (missing_local_token). Silakan login terlebih dahulu.'
+      );
       return;
     }
 
@@ -310,9 +320,10 @@ export function PackagesAndConsultationView({
     try {
       const res = await fetch('/api/subscription/pay', {
         method: 'POST',
+        cache: 'no-store',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${activeToken}`,
         },
         body: JSON.stringify({
           plan: checkoutPlan.id,
@@ -324,13 +335,14 @@ export function PackagesAndConsultationView({
       const data = await res.json().catch(() => ({}));
 
       if (!res.ok) {
+        const codeTag = typeof data?.code === 'string' && data.code ? ` [${data.code}]` : '';
         if (res.status === 401) {
           setPayError(
-            data.error || 'Sesi login Anda telah berakhir. Silakan login kembali untuk mengaktifkan paket.'
+            `${data.error || 'Sesi login Anda tidak valid.'}${codeTag}`
           );
         } else {
           setPayError(
-            data.error || `Gagal mengaktifkan ${checkoutPlan.name} (kode ${res.status}). Silakan coba lagi.`
+            `${data.error || `Gagal mengaktifkan ${checkoutPlan.name} (kode ${res.status}). Silakan coba lagi.`}${codeTag}`
           );
         }
         return;
@@ -344,11 +356,11 @@ export function PackagesAndConsultationView({
       const returnedToken =
         typeof data?.session?.token === 'string' && data.session.token.trim()
           ? data.session.token.trim()
-          : undefined;
+          : activeToken;
       // Immediately update active user/session state & localStorage
       onUserUpdated(data.user as UserProfile, returnedToken);
-      // Re-fetch authoritative profile from /api/auth/me so all UI sections stay in sync
-      await onRefreshProfile?.();
+      // Re-fetch authoritative profile from /api/auth/me using the freshly minted token
+      await onRefreshProfile?.(returnedToken);
 
       const invoiceLabel = data.receiptId ? ` (Invoice: ${data.receiptId})` : '';
       setPayNotice(
@@ -356,9 +368,10 @@ export function PackagesAndConsultationView({
       );
       setCheckoutPlanId(null);
       setBarcodeDirected(false);
-    } catch {
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
       setPayError(
-        'Gagal terhubung ke server saat aktivasi paket. Periksa koneksi internet Anda lalu coba lagi.'
+        `Gagal terhubung ke server saat aktivasi paket${detail}. Periksa koneksi internet Anda lalu coba lagi.`
       );
     } finally {
       payLockRef.current = false;

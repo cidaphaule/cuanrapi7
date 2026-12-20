@@ -191,6 +191,7 @@ export default function App() {
     }
   });
   const [sessionNeedsReconnect, setSessionNeedsReconnect] = useState(false);
+  const [sessionReconnectReason, setSessionReconnectReason] = useState('');
   const [reconnectingSession, setReconnectingSession] = useState(false);
   const [showTour, setShowTour] = useState(false);
   const [globalAccAlert, setGlobalAccAlert] = useState<Appointment | null>(null);
@@ -276,14 +277,44 @@ export default function App() {
   }, [user?.id, adjustments]);
 
   const applyUserProfile = (nextUser: UserProfile | null, nextToken?: string) => {
-    setUser(nextUser);
-    try {
-      if (nextUser) {
-        localStorage.setItem('cuanrapi_user', JSON.stringify(nextUser));
-        setSessionNeedsReconnect(false);
-      } else {
-        localStorage.removeItem('cuanrapi_user');
+    setUser((prev) => {
+      if (nextUser && prev && prev.id === nextUser.id) {
+        const prevAct = prev.planActivatedAt ? Date.parse(prev.planActivatedAt) : 0;
+        const nextAct = nextUser.planActivatedAt ? Date.parse(nextUser.planActivatedAt) : 0;
+        if (prevAct > nextAct) {
+          const merged = {
+            ...nextUser,
+            plan: prev.plan,
+            paymentStatus: prev.paymentStatus,
+            paymentMethod: prev.paymentMethod ?? nextUser.paymentMethod,
+            planActivatedAt: prev.planActivatedAt,
+            lastPaymentAmount: prev.lastPaymentAmount ?? nextUser.lastPaymentAmount,
+            lastPaymentReceiptId: prev.lastPaymentReceiptId ?? nextUser.lastPaymentReceiptId,
+          };
+          try {
+            localStorage.setItem('cuanrapi_user', JSON.stringify(merged));
+          } catch {
+            // Ignore storage error
+          }
+          return merged;
+        }
       }
+      try {
+        if (nextUser) {
+          localStorage.setItem('cuanrapi_user', JSON.stringify(nextUser));
+        } else {
+          localStorage.removeItem('cuanrapi_user');
+        }
+      } catch {
+        // Ignore storage error
+      }
+      return nextUser;
+    });
+    if (nextUser) {
+      setSessionNeedsReconnect(false);
+      setSessionReconnectReason('');
+    }
+    try {
       if (nextToken) {
         localStorage.setItem('cuanrapi_token', nextToken);
         setToken(nextToken);
@@ -293,17 +324,28 @@ export default function App() {
     }
   };
 
-  const refreshActiveProfile = async (): Promise<UserProfile | null> => {
-    if (!token) return null;
+  const refreshActiveProfile = async (overrideToken?: string): Promise<UserProfile | null> => {
+    let activeToken = (overrideToken || token || '').trim();
+    if (!activeToken) {
+      try {
+        activeToken = (localStorage.getItem('cuanrapi_token') || '').trim();
+      } catch {
+        activeToken = '';
+      }
+    }
+    if (!activeToken) return null;
     setReconnectingSession(true);
     try {
       const res = await fetch('/api/auth/me', {
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { Authorization: `Bearer ${activeToken}` },
         cache: 'no-store',
       });
       if (res.status === 401) {
+        const errData = await res.json().catch(() => ({}));
+        const codeTag = typeof errData?.code === 'string' && errData.code ? ` [${errData.code}]` : '';
         // Never auto-logout: keep account saved on device and surface a reconnect notice
         setSessionNeedsReconnect(true);
+        setSessionReconnectReason(`${errData?.error || 'Sesi perlu disinkronkan ulang.'}${codeTag}`);
         return null;
       }
       if (!res.ok) return null;
@@ -311,6 +353,7 @@ export default function App() {
       if (data?.user) {
         applyUserProfile(data.user as UserProfile);
         setSessionNeedsReconnect(false);
+        setSessionReconnectReason('');
         return data.user as UserProfile;
       }
       return null;
@@ -366,7 +409,12 @@ export default function App() {
     })
       .then(async (res) => {
         if (res.status === 401) {
-          throw new Error('unauthorized');
+          const errData = await res.json().catch(() => ({}));
+          const codeTag =
+            typeof errData?.code === 'string' && errData.code ? ` [${errData.code}]` : '';
+          throw new Error(
+            `unauthorized:${errData?.error || 'Sesi perlu disinkronkan ulang.'}${codeTag}`
+          );
         }
         if (!res.ok) {
           return null;
@@ -376,6 +424,7 @@ export default function App() {
       .then((data) => {
         if (cancelled || !data?.user) return;
         setSessionNeedsReconnect(false);
+        setSessionReconnectReason('');
         applyUserProfile(data.user as UserProfile);
         return Promise.all([
           fetch('/api/transactions', {
@@ -402,9 +451,10 @@ export default function App() {
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        if (err instanceof Error && err.message === 'unauthorized') {
+        if (err instanceof Error && err.message.startsWith('unauthorized:')) {
           // Keep saved account & cached data on device until user clicks Logout
           setSessionNeedsReconnect(true);
+          setSessionReconnectReason(err.message.slice('unauthorized:'.length));
         }
       })
       .finally(() => {
@@ -1015,6 +1065,7 @@ export default function App() {
           <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 text-xs font-semibold text-amber-950 dark:text-amber-100">
             <span>
               Akun <strong>{user.companyName}</strong> tetap tersimpan di perangkat ini, namun sinkronisasi sesi ke server perlu diperbarui.
+              {sessionReconnectReason ? ` (${sessionReconnectReason})` : ''}
             </span>
             <div className="flex flex-wrap items-center gap-2">
               <button
