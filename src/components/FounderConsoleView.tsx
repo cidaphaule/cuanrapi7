@@ -26,6 +26,7 @@ import { TwoWayCallRoom } from './TwoWayCallRoom';
 import type { TranslationDict } from '../i18n/translations';
 import type {
   Appointment,
+  AuthActivityRecord,
   AuthActivityType,
   FounderOverviewResponse,
   FounderSession,
@@ -77,7 +78,10 @@ export function FounderConsoleView({
   // Media consent & WebRTC call state
   const [showMediaModal, setShowMediaModal] = useState(false);
   const [callNotice, setCallNotice] = useState('');
-  const [liveAlert, setLiveAlert] = useState<string>('');
+  const [liveAlert, setLiveAlert] = useState<{
+    text: string;
+    target: 'appointments' | 'activities';
+  } | null>(null);
 
   const monitorWsRef = useRef<WebSocket | null>(null);
 
@@ -164,7 +168,7 @@ export function FounderConsoleView({
           return;
         }
         setMonitorConnected(true);
-        ws.send(JSON.stringify({ type: 'monitor:subscribe' }));
+        ws.send(JSON.stringify({ type: 'monitor:subscribe', token: founderSession.token }));
         fetchOverview();
         pingTimer = window.setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
@@ -177,13 +181,44 @@ export function FounderConsoleView({
         try {
           const data = JSON.parse(event.data);
           if (data.type === 'pong') return;
+          if (data.type === 'monitor:unauthorized') {
+            onFounderLogout();
+            return;
+          }
           if (data.type === 'monitor:refresh') {
+            fetchOverview();
+          } else if (data.type === 'auth-activity:created' && data.activity) {
+            const act = data.activity as AuthActivityRecord;
+            setOverview((prev) => {
+              if (!prev) return prev;
+              const exists = prev.authActivities.some((item) => item.id === act.id);
+              const nextActivities = exists
+                ? prev.authActivities
+                : [act, ...prev.authActivities].slice(0, 250);
+              return {
+                ...prev,
+                authActivities: nextActivities,
+                lastExcelSyncAt: (data.lastExcelSyncAt as string) || act.timestamp,
+              };
+            });
+            if (act.activityType === 'register') {
+              setLiveAlert({
+                text: `Pendaftaran akun baru real-time: ${act.companyName} (${act.ownerName}) · ${act.email} — otomatis masuk ke Aktivitas Login & Excel.`,
+                target: 'activities',
+              });
+            } else if (act.activityType === 'login' && act.status === 'success') {
+              setLiveAlert({
+                text: `Login baru terdeteksi: ${act.companyName} (${act.ownerName}) — tersimpan ke Aktivitas Login & Excel.`,
+                target: 'activities',
+              });
+            }
             fetchOverview();
           } else if (data.type === 'appointment:created' && data.appointment) {
             const app = data.appointment as Appointment;
-            setLiveAlert(
-              `Pengajuan janji temu baru masuk dari ${app.companyName} (${app.ownerName}) · ${app.date} ${app.time}`
-            );
+            setLiveAlert({
+              text: `Pengajuan janji temu baru masuk dari ${app.companyName} (${app.ownerName}) · ${app.date} ${app.time}`,
+              target: 'appointments',
+            });
             fetchOverview();
           } else if (data.type === 'appointment:updated') {
             fetchOverview();
@@ -245,7 +280,7 @@ export function FounderConsoleView({
         monitorWsRef.current = null;
       }
     };
-  }, [fetchOverview]);
+  }, [fetchOverview, founderSession.token, onFounderLogout]);
 
   // Fetch initial chat history when selecting a room
   useEffect(() => {
@@ -517,22 +552,32 @@ export function FounderConsoleView({
         <div className="rounded-xl border-2 border-[#5eaf73] bg-[#5eaf73]/15 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs font-semibold text-[#00072d] dark:text-white">
           <div className="flex items-center gap-2">
             <Radio className="h-4 w-4 text-[#2d7a47] dark:text-[#5eaf73] animate-pulse" />
-            <span>{liveAlert}</span>
+            <span>{liveAlert.text}</span>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => {
-                setAppointmentFilter('requested');
-                accSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                if (liveAlert.target === 'activities') {
+                  setActivityFilter('all');
+                  authActivitySectionRef.current?.scrollIntoView({
+                    behavior: 'smooth',
+                    block: 'start',
+                  });
+                } else {
+                  setAppointmentFilter('requested');
+                  accSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }
               }}
               className="rounded-lg bg-[#0a2472] px-3 py-1.5 text-white cursor-pointer"
             >
-              Lihat Antrean ACC
+              {liveAlert.target === 'activities'
+                ? 'Lihat Aktivitas & Excel'
+                : 'Lihat Antrean ACC'}
             </button>
             <button
               type="button"
-              onClick={() => setLiveAlert('')}
+              onClick={() => setLiveAlert(null)}
               className="rounded-lg border border-[#0a2472]/25 px-2.5 py-1.5 cursor-pointer"
             >
               Tutup
@@ -1191,9 +1236,21 @@ export function FounderConsoleView({
               Aktivitas Daftar &amp; Login User + Export Excel (.xlsx)
             </h3>
             <p className="text-xs text-[#051650]/70 dark:text-[#eef3ff]/70 max-w-2xl">
-              Seluruh riwayat pendaftaran akun dan login berulang tersimpan otomatis. File Excel berisi 2 sheet:
-              <strong> Biodata &amp; Akun</strong> (termasuk status enkripsi password scrypt) dan{' '}
+              Setiap pendaftaran akun baru &amp; login tersimpan otomatis secara <strong>real-time</strong> ke database dan Excel (.xlsx). File Excel berisi 2 sheet:{' '}
+              <strong>Biodata &amp; Akun</strong> (lengkap dengan alamat, nomor HP, status akun &amp; enkripsi password) dan{' '}
               <strong>Aktivitas Daftar &amp; Login</strong>.
+            </p>
+            <p className="text-[11px] font-medium text-[#2d7a47] dark:text-[#5eaf73]">
+              Sinkronisasi otomatis real-time: {stats?.totalUsers ?? 0} akun ·{' '}
+              {overview?.authActivities?.length ?? 0} aktivitas
+              {overview?.lastExcelSyncAt
+                ? ` · Terakhir disinkronkan ${new Date(overview.lastExcelSyncAt).toLocaleTimeString('id-ID', {
+                    timeZone: 'Asia/Jakarta',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  })} WIB`
+                : ''}
             </p>
           </div>
 
@@ -1319,6 +1376,11 @@ export function FounderConsoleView({
                       </td>
                       <td className="px-4 py-2.5">
                         <p className="text-[#00072d] dark:text-white">{act.email || '-'}</p>
+                        {act.personalPhone && (
+                          <p className="font-mono-num text-[10px] text-[#123499] dark:text-[#93c5fd]">
+                            HP: {act.personalPhone}
+                          </p>
+                        )}
                         {act.identifierUsed && (
                           <p className="text-[10px] text-[#051650]/65 dark:text-[#eef3ff]/65">
                             Input: {act.identifierUsed}

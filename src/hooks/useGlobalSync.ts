@@ -66,22 +66,34 @@ export function useGlobalSync({
     let pingTimer: number | null = null;
     const deviceId = getOrCreateDeviceId();
 
+    let lastFocusSyncAt = 0;
+
     const syncFromHttp = () => {
       if (disposed) return;
+      const now = Date.now();
+      if (now - lastFocusSyncAt < 5000) return;
+      lastFocusSyncAt = now;
+
       fetch('/api/auth/me', {
         headers: { Authorization: `Bearer ${token}` },
       })
-        .then((r) => (r.status === 401 ? Promise.reject('unauthorized') : r.ok ? r.json() : null))
+        .then(async (r) => {
+          if (r.status === 401) {
+            throw new Error('unauthorized');
+          }
+          if (!r.ok) return null;
+          return r.json().catch(() => null);
+        })
         .then((data) => {
           if (!disposed && data?.user) {
             callbacksRef.current.onUserUpdated(data.user as UserProfile);
             return Promise.all([
               fetch('/api/transactions', {
                 headers: { Authorization: `Bearer ${token}` },
-              }).then((tr) => (tr.ok ? tr.json() : null)),
+              }).then((tr) => (tr.ok ? tr.json().catch(() => null) : null)),
               fetch('/api/bookkeeping/adjustments', {
                 headers: { Authorization: `Bearer ${token}` },
-              }).then((ar) => (ar.ok ? ar.json() : null)),
+              }).then((ar) => (ar.ok ? ar.json().catch(() => null) : null)),
             ]).then(([txData, adjData]) => {
               if (!disposed && txData && Array.isArray(txData.transactions)) {
                 callbacksRef.current.onFullTransactionsSync(txData.transactions as Transaction[]);
@@ -94,8 +106,8 @@ export function useGlobalSync({
             });
           }
         })
-        .catch((err) => {
-          if (err === 'unauthorized' && !disposed) {
+        .catch((err: unknown) => {
+          if (err instanceof Error && err.message === 'unauthorized' && !disposed) {
             callbacksRef.current.onSessionInvalid?.();
           }
         });
@@ -138,7 +150,9 @@ export function useGlobalSync({
         if (data.type === 'pong') return;
 
         if (data.type === 'sync:unauthorized') {
-          callbacksRef.current.onSessionInvalid?.();
+          // Confirm via HTTP /api/auth/me before logging the user out to avoid spurious WS disconnects
+          lastFocusSyncAt = 0;
+          syncFromHttp();
           return;
         }
 

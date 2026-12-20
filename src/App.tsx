@@ -20,6 +20,7 @@ import { BookkeepingView, type BookTab } from './components/BookkeepingView';
 import { BusinessModulesView } from './components/BusinessModulesView';
 import { CoinCursorOverlay } from './components/CoinCursorOverlay';
 import { CuanRapiLogoMark, CuanRapiWordmark } from './components/CuanRapiBrand';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { FloatingWhatsAppWidget } from './components/FloatingWhatsAppWidget';
 import { FoundersView } from './components/FoundersView';
 import { LandingHero } from './components/LandingHero';
@@ -68,9 +69,46 @@ export default function App() {
     }
   });
 
-  const [activePage, setActivePage] = useState<ActivePage>('home');
+  const [activePage, setActivePage] = useState<ActivePage>(() => {
+    try {
+      const saved = sessionStorage.getItem('cuanrapi_active_page');
+      if (
+        saved === 'home' ||
+        saved === 'modules' ||
+        saved === 'aistudio' ||
+        saved === 'bookkeeping' ||
+        saved === 'packages' ||
+        saved === 'founders' ||
+        saved === 'auth'
+      ) {
+        return saved;
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return 'home';
+  });
   const [selectedModuleId, setSelectedModuleId] = useState<string>(BUSINESS_MODULES[0].id);
-  const [bookkeepingTab, setBookkeepingTab] = useState<BookTab>('overview');
+  const [bookkeepingTab, setBookkeepingTab] = useState<BookTab>(() => {
+    try {
+      const saved = sessionStorage.getItem('cuanrapi_book_tab');
+      if (
+        saved === 'overview' ||
+        saved === 'history' ||
+        saved === 'journal' ||
+        saved === 'ledger' ||
+        saved === 'trialBalance' ||
+        saved === 'adjustments' ||
+        saved === 'incomeStatement' ||
+        saved === 'balanceSheet'
+      ) {
+        return saved;
+      }
+    } catch {
+      // Ignore storage error
+    }
+    return 'overview';
+  });
   const [modulesMenuOpen, setModulesMenuOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -84,6 +122,13 @@ export default function App() {
     }
   });
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(() => {
+    try {
+      return Boolean(localStorage.getItem('cuanrapi_token'));
+    } catch {
+      return false;
+    }
+  });
   const [founderSession, setFounderSession] = useState<FounderSession | null>(null);
   const [foundersInitialTab, setFoundersInitialTab] = useState<'profile' | 'console'>('profile');
   const [transactions, setTransactions] = useState<Transaction[]>([]);
@@ -139,6 +184,22 @@ export default function App() {
     }
   }, [coinCursorEnabled]);
 
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('cuanrapi_active_page', activePage);
+    } catch {
+      // Ignore storage error
+    }
+  }, [activePage]);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('cuanrapi_book_tab', bookkeepingTab);
+    } catch {
+      // Ignore storage error
+    }
+  }, [bookkeepingTab]);
+
   // Global cross-device WebSocket sync for logged-in users across all tabs & devices
   useGlobalSync({
     token,
@@ -176,47 +237,77 @@ export default function App() {
     },
   });
 
-  // Restore session and load transactions & adjustments
+  // Restore session and load transactions & adjustments (only clear session on explicit 401)
   useEffect(() => {
     if (!token) {
       setUser(null);
       setTransactions([]);
       setAdjustments({ depreciation: 0, accruedExpense: 0 });
+      setAuthLoading(false);
       return;
     }
+    let cancelled = false;
+    setAuthLoading(true);
+
     fetch('/api/auth/me', {
       headers: { Authorization: `Bearer ${token}` },
     })
-      .then((res) => (res.ok ? res.json() : Promise.reject()))
+      .then(async (res) => {
+        if (res.status === 401) {
+          throw new Error('unauthorized');
+        }
+        if (!res.ok) {
+          return null;
+        }
+        return res.json().catch(() => null);
+      })
       .then((data) => {
-        if (data.user) {
-          setUser(data.user);
-          return Promise.all([
-            fetch('/api/transactions', {
-              headers: { Authorization: `Bearer ${token}` },
-            }).then((r) => r.json()),
-            fetch('/api/bookkeeping/adjustments', {
-              headers: { Authorization: `Bearer ${token}` },
-            }).then((r) => (r.ok ? r.json() : null)),
-          ]).then(([txData, adjData]) => {
-            if (Array.isArray(txData?.transactions)) {
-              setTransactions(sortTransactionsNewest(txData.transactions));
-            }
-            if (adjData?.adjustments) {
-              setAdjustments(adjData.adjustments);
-            }
-          });
+        if (cancelled || !data?.user) return;
+        setUser(data.user);
+        return Promise.all([
+          fetch('/api/transactions', {
+            headers: { Authorization: `Bearer ${token}` },
+          })
+            .then((r) => (r.ok ? r.json().catch(() => null) : null))
+            .catch(() => null),
+          fetch('/api/bookkeeping/adjustments', {
+            headers: { Authorization: `Bearer ${token}` },
+          })
+            .then((r) => (r.ok ? r.json().catch(() => null) : null))
+            .catch(() => null),
+        ]).then(([txData, adjData]) => {
+          if (cancelled) return;
+          if (Array.isArray(txData?.transactions)) {
+            setTransactions(sortTransactionsNewest(txData.transactions));
+          }
+          if (adjData?.adjustments) {
+            setAdjustments(adjData.adjustments);
+          }
+        });
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        if (err instanceof Error && err.message === 'unauthorized') {
+          setToken(null);
+          setUser(null);
+          setTransactions([]);
+          setAdjustments({ depreciation: 0, accruedExpense: 0 });
+          try {
+            localStorage.removeItem('cuanrapi_token');
+          } catch {
+            // Ignore
+          }
         }
       })
-      .catch(() => {
-        setToken(null);
-        setUser(null);
-        try {
-          localStorage.removeItem('cuanrapi_token');
-        } catch {
-          // Ignore
+      .finally(() => {
+        if (!cancelled) {
+          setAuthLoading(false);
         }
       });
+
+    return () => {
+      cancelled = true;
+    };
   }, [token]);
 
   // Restore dedicated Founder session if saved
@@ -790,85 +881,88 @@ export default function App() {
 
       {/* Main Content Container */}
       <main className="mx-auto w-full max-w-7xl min-w-0 flex-1 px-3 sm:px-6 pt-6 sm:pt-8">
-        {activePage === 'home' && (
-          <LandingHero
-            t={t}
-            isLoggedIn={Boolean(user)}
-            onStartBookkeeping={() => navigate(user ? 'bookkeeping' : 'auth')}
-            onOpenModules={() => navigate('modules')}
-            onOpenAiStudio={() => navigate('aistudio')}
-          />
-        )}
+        <ErrorBoundary>
+          {activePage === 'home' && (
+            <LandingHero
+              t={t}
+              isLoggedIn={Boolean(user)}
+              onStartBookkeeping={() => navigate(user ? 'bookkeeping' : 'auth')}
+              onOpenModules={() => navigate('modules')}
+              onOpenAiStudio={() => navigate('aistudio')}
+            />
+          )}
 
-        {activePage === 'modules' && (
-          <BusinessModulesView
-            language={language}
-            t={t}
-            selectedModuleId={selectedModuleId}
-            onSelectModule={setSelectedModuleId}
-          />
-        )}
+          {activePage === 'modules' && (
+            <BusinessModulesView
+              language={language}
+              t={t}
+              selectedModuleId={selectedModuleId}
+              onSelectModule={setSelectedModuleId}
+            />
+          )}
 
-        {activePage === 'aistudio' && <AiStudyStudioView language={language} t={t} />}
+          {activePage === 'aistudio' && <AiStudyStudioView language={language} t={t} />}
 
-        {activePage === 'bookkeeping' && (
-          <BookkeepingView
-            language={language}
-            t={t}
-            user={user}
-            token={token}
-            transactions={transactions}
-            adjustments={adjustments}
-            initialTab={bookkeepingTab}
-            onTabChange={setBookkeepingTab}
-            onTransactionAdded={(tx) =>
-              setTransactions((prev) =>
-                prev.some((item) => item.id === tx.id)
-                  ? prev
-                  : sortTransactionsNewest([tx, ...prev])
-              )
-            }
-            onTransactionUpdated={(tx) =>
-              setTransactions((prev) =>
-                sortTransactionsNewest(prev.map((item) => (item.id === tx.id ? tx : item)))
-              )
-            }
-            onTransactionDeleted={(id) =>
-              setTransactions((prev) => prev.filter((item) => item.id !== id))
-            }
-            onAdjustmentsUpdated={setAdjustments}
-            onGoToAuth={() => navigate('auth')}
-          />
-        )}
+          {activePage === 'bookkeeping' && (
+            <BookkeepingView
+              language={language}
+              t={t}
+              user={user}
+              token={token}
+              authLoading={authLoading}
+              transactions={transactions}
+              adjustments={adjustments}
+              initialTab={bookkeepingTab}
+              onTabChange={setBookkeepingTab}
+              onTransactionAdded={(tx) =>
+                setTransactions((prev) =>
+                  prev.some((item) => item.id === tx.id)
+                    ? prev
+                    : sortTransactionsNewest([tx, ...prev])
+                )
+              }
+              onTransactionUpdated={(tx) =>
+                setTransactions((prev) =>
+                  sortTransactionsNewest(prev.map((item) => (item.id === tx.id ? tx : item)))
+                )
+              }
+              onTransactionDeleted={(id) =>
+                setTransactions((prev) => prev.filter((item) => item.id !== id))
+              }
+              onAdjustmentsUpdated={setAdjustments}
+              onGoToAuth={() => navigate('auth')}
+            />
+          )}
 
-        {activePage === 'packages' && (
-          <PackagesAndConsultationView
-            t={t}
-            user={user}
-            token={token}
-            transactions={transactions}
-            onUserUpdated={setUser}
-            onGoToAuth={() => navigate('auth')}
-          />
-        )}
+          {activePage === 'packages' && (
+            <PackagesAndConsultationView
+              t={t}
+              user={user}
+              token={token}
+              transactions={transactions}
+              onUserUpdated={setUser}
+              onGoToAuth={() => navigate('auth')}
+            />
+          )}
 
-        {activePage === 'founders' && (
-          <FoundersView
-            t={t}
-            founderSession={founderSession}
-            initialTab={foundersInitialTab}
-            onFounderAuthenticated={handleFounderAuthenticated}
-            onFounderLogout={handleFounderLogout}
-          />
-        )}
+          {activePage === 'founders' && (
+            <FoundersView
+              t={t}
+              founderSession={founderSession}
+              initialTab={foundersInitialTab}
+              onFounderAuthenticated={handleFounderAuthenticated}
+              onFounderLogout={handleFounderLogout}
+            />
+          )}
 
-        {activePage === 'auth' && (
-          <AuthView
-            t={t}
-            onAuthenticated={handleAuthenticated}
-            onFounderAuthenticated={handleFounderAuthenticated}
-          />
-        )}
+          {activePage === 'auth' && (
+            <AuthView
+              t={t}
+              onAuthenticated={handleAuthenticated}
+              onFounderAuthenticated={handleFounderAuthenticated}
+            />
+          )}
+        </ErrorBoundary>
       </main>
 
       {/* Quiet Footer */}

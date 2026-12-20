@@ -249,6 +249,8 @@ export interface AuthActivityRecord {
   ownerName: string;
   companyName: string;
   email: string;
+  personalPhone?: string;
+  address?: string;
   businessType?: string;
   plan?: SubscriptionPlanId;
   identifierUsed?: string;
@@ -259,6 +261,20 @@ export interface AuthActivityRecord {
   timestamp: string;
 }
 
+export interface PasswordResetRecord {
+  id: string;
+  nonce: string;
+  email: string;
+  userId: string;
+  codeHash: string;
+  salt: string;
+  pwVersion: string;
+  expiresAt: number;
+  createdAt: number;
+  attemptsLeft: number;
+  used: boolean;
+}
+
 export interface FounderOverviewResponse {
   stats: FounderOverviewStats;
   planBreakdown: PlanBreakdownItem[];
@@ -267,6 +283,8 @@ export interface FounderOverviewResponse {
   appointments: Appointment[];
   liveRooms: LiveRoomMonitor[];
   authActivities: AuthActivityRecord[];
+  lastExcelSyncAt?: string;
 }
+
 
 

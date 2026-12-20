@@ -40,7 +40,7 @@ export function resolveAccountsForPresetAndMethod(
 }
 
 export function getAccountCodePrefix(accountName: string): string {
-  const match = accountName.trim().match(/^(\d{3})/);
+  const match = String(accountName || '').trim().match(/^(\d{3})/);
   return match ? match[1] : '999';
 }
 
@@ -127,22 +127,27 @@ export interface FullAccountingState {
 
 export function sortTransactionsNewest(list: Transaction[]): Transaction[] {
   return [...list].sort(
-    (a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)
+    (a, b) =>
+      String(b?.date || '').localeCompare(String(a?.date || '')) ||
+      String(b?.createdAt || '').localeCompare(String(a?.createdAt || ''))
   );
 }
 
 export function sortTransactionsChronological(list: Transaction[]): Transaction[] {
   return [...list].sort(
-    (a, b) => a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt)
+    (a, b) =>
+      String(a?.date || '').localeCompare(String(b?.date || '')) ||
+      String(a?.createdAt || '').localeCompare(String(b?.createdAt || ''))
   );
 }
 
 export function computeCashNet(list: Transaction[]): number {
   return list.reduce((sum, tx) => {
-    const debitIsCash = getAccountCodePrefix(tx.debitAccount) === '101';
-    const creditIsCash = getAccountCodePrefix(tx.creditAccount) === '101';
-    if (debitIsCash && !creditIsCash) return sum + tx.amount;
-    if (creditIsCash && !debitIsCash) return sum - tx.amount;
+    const amount = Number(tx?.amount) || 0;
+    const debitIsCash = getAccountCodePrefix(tx?.debitAccount || '') === '101';
+    const creditIsCash = getAccountCodePrefix(tx?.creditAccount || '') === '101';
+    if (debitIsCash && !creditIsCash) return sum + amount;
+    if (creditIsCash && !debitIsCash) return sum - amount;
     return sum;
   }, 0);
 }
@@ -224,25 +229,31 @@ export function computeAccountingState(
   };
 
   for (const tx of chronologicalTransactions) {
+    if (!tx) continue;
+    const amount = Number(tx.amount) || 0;
+    const debitAcc = String(tx.debitAccount || '101 - Kas / Bank');
+    const creditAcc = String(tx.creditAccount || '401 - Pendapatan Penjualan');
+    const dateStr = String(tx.date || getLocalDateIso());
+    const descStr = String(tx.description || '-');
     postLine(
-      tx.debitAccount,
-      tx.creditAccount,
+      debitAcc,
+      creditAcc,
       `${tx.id}-d`,
-      tx.date,
-      tx.description,
-      tx.amount,
+      dateStr,
+      descStr,
+      amount,
       0,
       tx.notes,
       false
     );
     postLine(
-      tx.creditAccount,
-      tx.debitAccount,
+      creditAcc,
+      debitAcc,
       `${tx.id}-c`,
-      tx.date,
-      tx.description,
+      dateStr,
+      descStr,
       0,
-      tx.amount,
+      amount,
       tx.notes,
       false
     );

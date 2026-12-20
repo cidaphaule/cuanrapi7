@@ -5,7 +5,6 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
-import nodemailer from 'nodemailer';
 import { Type } from '@google/genai';
 import ExcelJS from 'exceljs';
 import {
@@ -15,6 +14,17 @@ import {
   streamGeminiTutorReply,
   tanyaGemini,
 } from './server/geminiService.ts';
+import {
+  RESET_RESEND_COOLDOWN_MS,
+  RESET_RESEND_COOLDOWN_SECONDS,
+  createDummyResetToken,
+  createResetChallengePair,
+  getEmailProvider,
+  isEmailServiceConfigured,
+  sendPasswordResetOtpEmail,
+  verifyOtpHash,
+  verifySignedResetToken,
+} from './server/passwordResetService.ts';
 import type {
   Appointment,
   AuthActivityRecord,
@@ -24,6 +34,7 @@ import type {
   ConsultMessage,
   FounderOverviewResponse,
   LiveRoomMonitor,
+  PasswordResetRecord,
   PlanBreakdownItem,
   RegisteredBusinessSummary,
   SafetyReport,
@@ -36,7 +47,10 @@ import type {
 dotenv.config();
 
 const PORT = Number(process.env.PORT) || 3000;
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const DATA_DIR = IS_VERCEL
+  ? path.join('/tmp', 'cuanrapi-data')
+  : path.resolve(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'cuanrapi-db.json');
 const EXCEL_PATH = path.join(DATA_DIR, 'cuanrapi-biodata-akun.xlsx');
 
@@ -151,6 +165,7 @@ interface DatabaseSchema {
   messages: ConsultMessage[];
   safetyReports: SafetyReport[];
   authActivities: AuthActivityRecord[];
+  passwordResets: PasswordResetRecord[];
 }
 
 function ensureDataDir() {
@@ -172,6 +187,7 @@ function loadDb(): DatabaseSchema {
       messages: [],
       safetyReports: [],
       authActivities: [],
+      passwordResets: [],
     };
     fs.writeFileSync(DB_PATH, JSON.stringify(initial, null, 2), 'utf-8');
     return initial;
@@ -189,6 +205,7 @@ function loadDb(): DatabaseSchema {
       messages: parsed.messages ?? [],
       safetyReports: parsed.safetyReports ?? [],
       authActivities: parsed.authActivities ?? [],
+      passwordResets: parsed.passwordResets ?? [],
     };
 
     // Backfill registration history for existing accounts that predate authActivities
@@ -205,6 +222,8 @@ function loadDb(): DatabaseSchema {
           ownerName: u.ownerName,
           companyName: u.companyName,
           email: u.email,
+          personalPhone: u.personalPhone,
+          address: u.address,
           businessType: u.businessType,
           plan: u.plan,
           identifierUsed: u.companyName,
@@ -216,7 +235,9 @@ function loadDb(): DatabaseSchema {
       }
     }
     if (backfilled) {
-      fs.writeFileSync(DB_PATH, JSON.stringify(loaded, null, 2), 'utf-8');
+      const tmpPath = `${DB_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(loaded, null, 2), 'utf-8');
+      fs.renameSync(tmpPath, DB_PATH);
     }
     return loaded;
   } catch {
@@ -230,16 +251,25 @@ function loadDb(): DatabaseSchema {
       messages: [],
       safetyReports: [],
       authActivities: [],
+      passwordResets: [],
     };
   }
 }
 
 let db: DatabaseSchema = loadDb();
+let lastExcelSyncAt: string | undefined;
+let excelWriteChain: Promise<void> = Promise.resolve();
+
+function writeFileAtomically(targetPath: string, data: string | Buffer) {
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, data);
+  fs.renameSync(tmpPath, targetPath);
+}
 
 function saveDb() {
   try {
     ensureDataDir();
-    fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2), 'utf-8');
+    writeFileAtomically(DB_PATH, JSON.stringify(db, null, 2));
   } catch (err) {
     console.warn('Warning: unable to persist database file to disk:', err);
   }
@@ -335,7 +365,7 @@ async function buildAccountsExcelBuffer(): Promise<Buffer> {
         loginCount: u.loginCount ?? 0,
         lastLoginAt: formatDateTimeWib(u.lastLoginAt),
         createdAt: formatDateTimeWib(u.createdAt),
-        passwordSecurity: `Aktif · Scrypt Hash (${u.passwordHash.slice(0, 14)}...)`,
+        passwordSecurity: 'Aktif · Tersimpan Aman (Scrypt + Salt Unik)',
       });
     });
   }
@@ -351,6 +381,8 @@ async function buildAccountsExcelBuffer(): Promise<Buffer> {
     { header: 'Nama Perusahaan / Usaha', key: 'companyName', width: 26 },
     { header: 'Nama Pemilik', key: 'ownerName', width: 22 },
     { header: 'Email', key: 'email', width: 28 },
+    { header: 'No. HP Pribadi', key: 'personalPhone', width: 16 },
+    { header: 'Alamat Usaha', key: 'address', width: 28 },
     { header: 'Kategori Usaha', key: 'businessType', width: 20 },
     { header: 'Paket', key: 'plan', width: 16 },
     { header: 'Akun / Identifier Input', key: 'identifierUsed', width: 26 },
@@ -369,6 +401,7 @@ async function buildAccountsExcelBuffer(): Promise<Buffer> {
     });
   } else {
     sortedActivities.forEach((act, idx) => {
+      const matchedUser = act.userId ? db.users.find((u) => u.id === act.userId) : undefined;
       activitySheet.addRow({
         no: idx + 1,
         timestamp: formatDateTimeWib(act.timestamp),
@@ -377,6 +410,8 @@ async function buildAccountsExcelBuffer(): Promise<Buffer> {
         companyName: act.companyName || '-',
         ownerName: act.ownerName || '-',
         email: act.email || '-',
+        personalPhone: act.personalPhone || matchedUser?.personalPhone || '-',
+        address: act.address || matchedUser?.address || '-',
         businessType: act.businessType || '-',
         plan: act.plan ? PLAN_LABELS_ID[act.plan] || act.plan : '-',
         identifierUsed: act.identifierUsed || '-',
@@ -391,14 +426,21 @@ async function buildAccountsExcelBuffer(): Promise<Buffer> {
   return Buffer.from(arrayBuffer);
 }
 
-async function syncAccountsExcelWorkbook() {
-  try {
-    ensureDataDir();
-    const buffer = await buildAccountsExcelBuffer();
-    fs.writeFileSync(EXCEL_PATH, buffer);
-  } catch (err) {
-    console.warn('Warning: unable to write accounts Excel workbook to disk:', err);
-  }
+function syncAccountsExcelWorkbook(precomputedBuffer?: Buffer): Promise<Buffer | null> {
+  let resultBuffer: Buffer | null = precomputedBuffer ?? null;
+  const task = async () => {
+    try {
+      ensureDataDir();
+      const buffer = precomputedBuffer ?? (await buildAccountsExcelBuffer());
+      writeFileAtomically(EXCEL_PATH, buffer);
+      lastExcelSyncAt = new Date().toISOString();
+      resultBuffer = buffer;
+    } catch (err) {
+      console.warn('Warning: unable to write accounts Excel workbook to disk:', err);
+    }
+  };
+  excelWriteChain = excelWriteChain.then(task, task);
+  return excelWriteChain.then(() => resultBuffer);
 }
 
 function getRequestIp(req: express.Request): string {
@@ -414,7 +456,7 @@ function getRequestDevice(req: express.Request): string {
   return typeof ua === 'string' && ua.trim() ? ua.slice(0, 80) : 'Web Browser';
 }
 
-function recordAuthActivity(entry: Omit<AuthActivityRecord, 'id' | 'timestamp'>) {
+function recordAuthActivity(entry: Omit<AuthActivityRecord, 'id' | 'timestamp'>): AuthActivityRecord {
   const record: AuthActivityRecord = {
     id: crypto.randomUUID(),
     timestamp: new Date().toISOString(),
@@ -426,7 +468,15 @@ function recordAuthActivity(entry: Omit<AuthActivityRecord, 'id' | 'timestamp'>)
   }
   saveDb();
   void syncAccountsExcelWorkbook();
+  broadcastMonitorEvent({
+    type: 'auth-activity:created',
+    activity: record,
+    totalUsers: db.users.length,
+    totalActivities: db.authActivities.length,
+    lastExcelSyncAt: record.timestamp,
+  });
   broadcastMonitorRefresh();
+  return record;
 }
 
 // Generate initial Excel workbook on startup so file is always present
@@ -442,8 +492,25 @@ function verifyPasswordHash(password: string, salt: string, expectedHex: string)
   return candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
 }
 
-const RUNTIME_SIGNING_SECRET =
-  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+function loadOrCreateSigningSecret(): string {
+  const envSecret = process.env.SESSION_SECRET?.trim();
+  if (envSecret) return envSecret;
+  try {
+    ensureDataDir();
+    const secretFile = path.join(DATA_DIR, '.runtime-signing-secret');
+    if (fs.existsSync(secretFile)) {
+      const existing = fs.readFileSync(secretFile, 'utf-8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretFile, generated, { encoding: 'utf-8', mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
+const RUNTIME_SIGNING_SECRET = loadOrCreateSigningSecret();
 
 function getUserPasswordVersion(user: StoredUser): string {
   return crypto.createHash('sha256').update(user.passwordSalt).digest('hex').slice(0, 12);
@@ -660,13 +727,17 @@ function getAuthUser(req: express.Request): StoredUser | null {
   return findUserByToken(token);
 }
 
-function getAuthFounder(req: express.Request): FounderSessionRecord | null {
-  const authHeader = req.headers.authorization;
-  if (!authHeader?.startsWith('Bearer ')) return null;
-  const token = authHeader.slice(7).trim();
+function findFounderByToken(token: string): FounderSessionRecord | null {
+  if (!token) return null;
   const stored = db.founderSessions.find((s) => s.token === token);
   if (stored) return stored;
   return verifySignedFounderToken(token);
+}
+
+function getAuthFounder(req: express.Request): FounderSessionRecord | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith('Bearer ')) return null;
+  return findFounderByToken(authHeader.slice(7).trim());
 }
 
 const app = express();
@@ -763,11 +834,13 @@ app.post('/api/auth/register', (req, res) => {
     ownerName: newUser.ownerName,
     companyName: newUser.companyName,
     email: newUser.email,
+    personalPhone: newUser.personalPhone,
+    address: newUser.address,
     businessType: newUser.businessType,
     plan: newUser.plan,
     identifierUsed: newUser.companyName,
     status: 'success',
-    notes: 'Pendaftaran akun baru + aktif otomatis (Trial 90 Hari)',
+    notes: 'Pendaftaran akun baru + password terenkripsi tersimpan (Trial 90 Hari)',
     deviceLabel: getRequestDevice(req),
     ipAddress: getRequestIp(req),
   });
@@ -807,13 +880,17 @@ app.post('/api/auth/login', (req, res) => {
     return;
   }
 
-  const candidateUsers = db.users.filter(
-    (u) =>
+  const normalizedPhoneInput = rawIdentifier.replace(/[^0-9]/g, '');
+  const candidateUsers = db.users.filter((u) => {
+    const storedPhoneDigits = u.personalPhone.replace(/[^0-9]/g, '');
+    return (
       u.companyName.trim().toLowerCase() === identifier ||
       u.email.trim().toLowerCase() === identifier ||
       u.personalPhone.trim().toLowerCase() === identifier ||
+      (normalizedPhoneInput.length >= 8 && storedPhoneDigits === normalizedPhoneInput) ||
       u.ownerName.trim().toLowerCase() === identifier
-  );
+    );
+  });
 
   if (candidateUsers.length === 0) {
     recordAuthActivity({
@@ -875,6 +952,8 @@ app.post('/api/auth/login', (req, res) => {
     ownerName: matchedUser.ownerName,
     companyName: matchedUser.companyName,
     email: matchedUser.email,
+    personalPhone: matchedUser.personalPhone,
+    address: matchedUser.address,
     businessType: matchedUser.businessType,
     plan: matchedUser.plan,
     identifierUsed: rawIdentifier,
@@ -930,275 +1009,355 @@ app.post('/api/auth/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-// Password Reset OTP Store (Email Verification)
-const RESET_CODE_TTL_MS = 10 * 60 * 1000;
-const RESET_MAX_ATTEMPTS = 5;
-const RESET_RESEND_COOLDOWN_MS = 25 * 1000;
-
-interface PasswordResetChallenge {
-  email: string;
-  userId: string;
-  codeHash: string;
-  salt: string;
-  expiresAt: number;
-  createdAt: number;
-  attemptsLeft: number;
-}
-
-const passwordResetStore = new Map<string, PasswordResetChallenge>();
-
-function pruneExpiredResetChallenges() {
+// Password Reset OTP Management (Persistent DB + Stateless HMAC Reset Token for Vercel)
+function pruneExpiredPasswordResets() {
   const now = Date.now();
-  for (const [emailKey, entry] of passwordResetStore.entries()) {
-    if (entry.expiresAt <= now) {
-      passwordResetStore.delete(emailKey);
-    }
+  const before = db.passwordResets.length;
+  db.passwordResets = db.passwordResets.filter(
+    (entry) => !entry.used && entry.expiresAt > now
+  );
+  if (db.passwordResets.length !== before) {
+    saveDb();
   }
 }
 
-function isSmtpConfigured(): boolean {
-  const host = process.env.SMTP_HOST?.trim();
-  const user = process.env.SMTP_USER?.trim();
-  const pass = process.env.SMTP_PASS?.trim();
-  return Boolean(host && user && pass);
+function getActiveResetRecord(email: string, nonce?: string): PasswordResetRecord | undefined {
+  const now = Date.now();
+  return db.passwordResets.find(
+    (entry) =>
+      !entry.used &&
+      entry.expiresAt > now &&
+      entry.email === email &&
+      (!nonce || entry.nonce === nonce)
+  );
 }
 
-async function sendPasswordResetEmail(
-  toEmail: string,
-  ownerName: string,
-  companyName: string,
-  code: string
-): Promise<boolean> {
-  if (!isSmtpConfigured()) return false;
-  const host = process.env.SMTP_HOST!.trim();
-  const port = Number(process.env.SMTP_PORT || 587);
-  const user = process.env.SMTP_USER!.trim();
-  const pass = process.env.SMTP_PASS!.trim();
-  const from = process.env.SMTP_FROM?.trim() || `CuanRapi <${user}>`;
+// Track recent resend requests in memory as fast rate-limit complement to db.passwordResets
+const resetCooldownByEmail = new Map<string, number>();
 
-  const transporter = nodemailer.createTransport({
-    host,
-    port,
-    secure: port === 465,
-    auth: { user, pass },
-  });
-
-  await transporter.sendMail({
-    from,
-    to: toEmail,
-    subject: 'Kode Verifikasi Reset Password Akun CuanRapi',
-    text: `Halo ${ownerName} (${companyName}),\n\nKami menerima permintaan reset password untuk akun CuanRapi Anda.\nKode Verifikasi Anda: ${code}\n\nKode berlaku selama 10 menit. Jangan bagikan kode ini kepada siapa pun.\nJika Anda tidak merasa meminta reset password, abaikan email ini.\n\nSalam,\nTim CuanRapi`,
-    html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:20px;border:1px solid #dbe7ff;border-radius:12px;">
-      <h2 style="color:#0a2472;margin:0 0 12px;">Reset Password CuanRapi</h2>
-      <p style="color:#1e293b;font-size:14px;">Halo <strong>${ownerName}</strong> (${companyName}),</p>
-      <p style="color:#334155;font-size:14px;">Gunakan kode verifikasi 6 digit berikut untuk mengatur ulang password akun CuanRapi Anda:</p>
-      <div style="margin:18px 0;padding:14px;background:#eaf1ff;border-radius:10px;text-align:center;font-size:28px;font-weight:bold;letter-spacing:6px;color:#0a2472;">${code}</div>
-      <p style="color:#64748b;font-size:12px;">Kode berlaku selama 10 menit. Jangan bagikan kode ini kepada siapa pun.</p>
-    </div>`,
-  });
-  return true;
+function checkResetCooldownSeconds(email: string): number {
+  const now = Date.now();
+  const memLast = resetCooldownByEmail.get(email) ?? 0;
+  const dbRecord = getActiveResetRecord(email);
+  const lastAt = Math.max(memLast, dbRecord?.createdAt ?? 0);
+  const elapsed = now - lastAt;
+  if (elapsed < RESET_RESEND_COOLDOWN_MS) {
+    return Math.ceil((RESET_RESEND_COOLDOWN_MS - elapsed) / 1000);
+  }
+  return 0;
 }
 
-// Auth: Forgot Password — Step 1 (Send 6-digit verification code to registered email)
-app.post('/api/auth/forgot-password/request', async (req, res) => {
-  pruneExpiredResetChallenges();
+// Status endpoint (non-sensitive) so UI knows if real email delivery is ready
+app.get('/api/auth/forgot-password/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const provider = getEmailProvider();
+  res.json({
+    configured: provider !== 'none',
+    provider,
+    cooldownSeconds: RESET_RESEND_COOLDOWN_SECONDS,
+  });
+});
+
+// Auth: Forgot Password — Step 1 Handler (Request OTP via Real Email)
+async function handleForgotPasswordRequest(req: express.Request, res: express.Response) {
+  pruneExpiredPasswordResets();
   const rawEmail = String(req.body?.email ?? '').trim().toLowerCase();
   if (!rawEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
     res.status(400).json({ error: 'Masukkan alamat email yang valid.' });
     return;
   }
 
-  const existingChallenge = passwordResetStore.get(rawEmail);
-  if (
-    existingChallenge &&
-    Date.now() - existingChallenge.createdAt < RESET_RESEND_COOLDOWN_MS
-  ) {
-    const waitSec = Math.ceil(
-      (RESET_RESEND_COOLDOWN_MS - (Date.now() - existingChallenge.createdAt)) / 1000
-    );
-    res.status(429).json({
-      error: `Tunggu ${waitSec} detik sebelum meminta kode verifikasi baru.`,
+  if (!isEmailServiceConfigured()) {
+    res.status(503).json({
+      code: 'EMAIL_NOT_CONFIGURED',
+      error:
+        'Layanan email belum aktif. Konfigurasikan RESEND_API_KEY atau kredensial SMTP (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS) pada Environment Variables server.',
     });
     return;
   }
 
+  const waitSec = checkResetCooldownSeconds(rawEmail);
+  if (waitSec > 0) {
+    res.status(429).json({
+      retryAfterSeconds: waitSec,
+      error: `Tunggu ${waitSec} detik sebelum meminta kode OTP baru.`,
+    });
+    return;
+  }
+
+  resetCooldownByEmail.set(rawEmail, Date.now());
   const user = db.users.find((u) => u.email.trim().toLowerCase() === rawEmail);
-  const smtpReady = isSmtpConfigured();
+
+  // Neutral response to prevent account email enumeration
+  const neutralResponseMessage =
+    'Jika alamat email tersebut terdaftar, kode OTP 6 digit telah dikirim ke kotak masuk atau folder Spam Anda.';
 
   if (!user) {
-    if (smtpReady) {
-      res.json({
-        ok: true,
-        delivery: 'email',
-        message: 'Jika email terdaftar, kode verifikasi 6 digit telah dikirim ke kotak masuk Anda.',
-      });
-      return;
-    }
-    res.status(404).json({ error: 'Email tersebut belum terdaftar pada sistem CuanRapi.' });
+    const dummyToken = createDummyResetToken(RUNTIME_SIGNING_SECRET, rawEmail);
+    res.json({
+      ok: true,
+      delivery: 'email',
+      resetToken: dummyToken,
+      cooldownSeconds: RESET_RESEND_COOLDOWN_SECONDS,
+      message: neutralResponseMessage,
+    });
     return;
   }
 
-  const code = String(crypto.randomInt(100000, 1000000));
-  const salt = crypto.randomBytes(16).toString('hex');
-  const codeHash = hashPassword(code, salt);
+  // Invalidate any prior active OTP records for this email
+  db.passwordResets = db.passwordResets.filter((entry) => entry.email !== rawEmail);
 
-  passwordResetStore.set(rawEmail, {
-    email: rawEmail,
-    userId: user.id,
-    codeHash,
-    salt,
-    expiresAt: Date.now() + RESET_CODE_TTL_MS,
-    createdAt: Date.now(),
-    attemptsLeft: RESET_MAX_ATTEMPTS,
-  });
-
-  if (smtpReady) {
-    try {
-      await sendPasswordResetEmail(user.email, user.ownerName, user.companyName, code);
-      res.json({
-        ok: true,
-        delivery: 'email',
-        message: `Kode verifikasi 6 digit telah dikirim ke email ${user.email}.`,
-      });
-    } catch (err) {
-      console.error('Failed to send reset password email via SMTP:', err);
-      passwordResetStore.delete(rawEmail);
-      res.status(502).json({
-        error: 'Gagal mengirim email verifikasi dari server SMTP. Periksa konfigurasi email server.',
-      });
-    }
-    return;
-  }
-
-  console.warn(
-    `[Password Reset Preview] SMTP belum dikonfigurasi. Kode verifikasi sementara dibuat untuk ${user.email}.`
+  const pwVersion = getUserPasswordVersion(user);
+  const { code, record, resetToken } = createResetChallengePair(
+    RUNTIME_SIGNING_SECRET,
+    rawEmail,
+    user.id,
+    pwVersion
   );
-  res.json({
-    ok: true,
-    delivery: 'preview',
-    previewCode: code,
-    message: `Kode verifikasi 6 digit telah dibuat untuk ${user.email}. (Mode Preview: SMTP belum diatur pada server Secrets).`,
-  });
-});
 
-// Auth: Forgot Password — Step 2 (Verify 6-digit email code)
-app.post('/api/auth/forgot-password/verify', (req, res) => {
-  pruneExpiredResetChallenges();
-  const rawEmail = String(req.body?.email ?? '').trim().toLowerCase();
-  const cleanCode = String(req.body?.code ?? '').replace(/\D/g, '');
+  db.passwordResets.push(record);
+  saveDb();
 
-  if (!rawEmail || cleanCode.length !== 6) {
-    res.status(400).json({ error: 'Masukkan email dan kode verifikasi 6 digit.' });
-    return;
-  }
-
-  const entry = passwordResetStore.get(rawEmail);
-  if (!entry || entry.expiresAt <= Date.now()) {
-    passwordResetStore.delete(rawEmail);
-    res.status(400).json({
-      error: 'Kode verifikasi tidak ditemukan atau sudah kedaluwarsa. Silakan kirim ulang kode.',
+  try {
+    await sendPasswordResetOtpEmail({
+      toEmail: user.email,
+      ownerName: user.ownerName,
+      companyName: user.companyName,
+      code,
     });
+    res.json({
+      ok: true,
+      delivery: 'email',
+      resetToken,
+      cooldownSeconds: RESET_RESEND_COOLDOWN_SECONDS,
+      message: neutralResponseMessage,
+    });
+  } catch (err) {
+    console.error('Failed to send password reset OTP email:', err);
+    db.passwordResets = db.passwordResets.filter((entry) => entry.id !== record.id);
+    resetCooldownByEmail.delete(rawEmail);
+    saveDb();
+    res.status(502).json({
+      error:
+        'Gagal mengirim email OTP. Pastikan kredensial RESEND_API_KEY / SMTP dan alamat MAIL_FROM sudah valid.',
+    });
+  }
+}
+
+app.post('/api/auth/forgot-password', handleForgotPasswordRequest);
+app.post('/api/auth/forgot-password/request', handleForgotPasswordRequest);
+
+// Helper to verify OTP against persistent record AND/OR stateless HMAC resetToken (for Vercel)
+function validateResetOtpSubmission(params: {
+  email: string;
+  otp: string;
+  resetToken?: string;
+}):
+  | { ok: true; record?: PasswordResetRecord; userId?: string; pwVersion?: string }
+  | { ok: false; status: number; error: string } {
+  const { email, otp, resetToken } = params;
+  const now = Date.now();
+
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || otp.length !== 6) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Masukkan alamat email dan kode OTP 6 digit yang valid.',
+    };
+  }
+
+  const tokenPayload = resetToken
+    ? verifySignedResetToken(RUNTIME_SIGNING_SECRET, resetToken)
+    : null;
+
+  if (tokenPayload && tokenPayload.dummy) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Kode OTP tidak valid atau sudah kedaluwarsa. Silakan kirim ulang kode.',
+    };
+  }
+
+  const record = getActiveResetRecord(email, tokenPayload?.nid);
+
+  if (record) {
+    if (record.used || record.expiresAt <= now) {
+      db.passwordResets = db.passwordResets.filter((e) => e.id !== record.id);
+      saveDb();
+      return {
+        ok: false,
+        status: 400,
+        error: 'Kode OTP sudah kedaluwarsa atau telah digunakan. Silakan minta kode baru.',
+      };
+    }
+
+    if (record.attemptsLeft <= 0) {
+      db.passwordResets = db.passwordResets.filter((e) => e.id !== record.id);
+      saveDb();
+      return {
+        ok: false,
+        status: 400,
+        error: 'Batas percobaan OTP habis. Silakan kirim ulang kode OTP baru.',
+      };
+    }
+
+    const matched = verifyOtpHash(otp, record.salt, record.codeHash);
+    if (!matched) {
+      record.attemptsLeft -= 1;
+      if (record.attemptsLeft <= 0) {
+        db.passwordResets = db.passwordResets.filter((e) => e.id !== record.id);
+        saveDb();
+        return {
+          ok: false,
+          status: 400,
+          error: 'Batas percobaan OTP habis. Silakan kirim ulang kode OTP baru.',
+        };
+      }
+      saveDb();
+      return {
+        ok: false,
+        status: 400,
+        error: `Kode OTP tidak sesuai. Sisa percobaan: ${record.attemptsLeft} kali.`,
+      };
+    }
+
+    return { ok: true, record, userId: record.userId, pwVersion: record.pwVersion };
+  }
+
+  // Stateless HMAC resetToken fallback when running across ephemeral serverless instances (Vercel)
+  if (tokenPayload) {
+    if (tokenPayload.email !== email || tokenPayload.exp <= now) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Kode OTP tidak ditemukan atau sudah kedaluwarsa. Silakan kirim ulang kode.',
+      };
+    }
+    const matched = verifyOtpHash(otp, tokenPayload.salt, tokenPayload.h);
+    if (!matched) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Kode OTP tidak sesuai. Periksa kembali angka 6 digit dari email Anda.',
+      };
+    }
+    return { ok: true, userId: tokenPayload.uid, pwVersion: tokenPayload.pwv };
+  }
+
+  return {
+    ok: false,
+    status: 400,
+    error: 'Kode OTP tidak ditemukan atau sudah kedaluwarsa. Silakan kirim ulang kode.',
+  };
+}
+
+// Auth: Forgot Password — Step 2 (Verify 6-digit email OTP)
+app.post('/api/auth/forgot-password/verify', (req, res) => {
+  pruneExpiredPasswordResets();
+  const rawEmail = String(req.body?.email ?? '').trim().toLowerCase();
+  const cleanOtp = String(req.body?.otp ?? req.body?.code ?? '').replace(/\D/g, '');
+  const resetToken = typeof req.body?.resetToken === 'string' ? req.body.resetToken.trim() : '';
+
+  const check = validateResetOtpSubmission({ email: rawEmail, otp: cleanOtp, resetToken });
+  if (!check.ok) {
+    res.status(check.status).json({ error: check.error });
     return;
   }
 
-  const candidateBuf = Buffer.from(hashPassword(cleanCode, entry.salt), 'hex');
-  const expectedBuf = Buffer.from(entry.codeHash, 'hex');
-  const matched =
-    candidateBuf.length === expectedBuf.length &&
-    crypto.timingSafeEqual(candidateBuf, expectedBuf);
-
-  if (!matched) {
-    entry.attemptsLeft -= 1;
-    if (entry.attemptsLeft <= 0) {
-      passwordResetStore.delete(rawEmail);
+  // Ensure token still matches current password version (single-use across stateless instances)
+  if (check.userId && check.pwVersion) {
+    const user = db.users.find((u) => u.id === check.userId);
+    if (!user || getUserPasswordVersion(user) !== check.pwVersion) {
       res.status(400).json({
-        error: 'Batas percobaan kode habis. Silakan kirim ulang kode verifikasi baru.',
+        error: 'Kode OTP sudah tidak berlaku. Silakan kirim ulang kode OTP baru.',
       });
       return;
     }
-    res.status(400).json({
-      error: `Kode verifikasi salah. Sisa percobaan: ${entry.attemptsLeft} kali.`,
-    });
-    return;
   }
 
   res.json({ ok: true, verified: true });
 });
 
-// Auth: Forgot Password — Step 3 (Verify code & set new password)
-app.post('/api/auth/forgot-password/reset', (req, res) => {
-  pruneExpiredResetChallenges();
+// Auth: Reset Password — Step 3 Handler (Verify OTP & update password securely)
+function handleResetPasswordSubmit(req: express.Request, res: express.Response) {
+  pruneExpiredPasswordResets();
   const rawEmail = String(req.body?.email ?? '').trim().toLowerCase();
-  const cleanCode = String(req.body?.code ?? '').replace(/\D/g, '');
+  const cleanOtp = String(req.body?.otp ?? req.body?.code ?? '').replace(/\D/g, '');
   const newPassword = String(req.body?.newPassword ?? '');
+  const confirmPassword =
+    req.body?.confirmPassword !== undefined ? String(req.body.confirmPassword) : newPassword;
+  const resetToken = typeof req.body?.resetToken === 'string' ? req.body.resetToken.trim() : '';
 
-  if (!rawEmail || cleanCode.length !== 6) {
-    res.status(400).json({ error: 'Email dan kode verifikasi 6 digit wajib diisi.' });
-    return;
-  }
   if (newPassword.length < 6) {
-    res.status(400).json({ error: 'Password baru minimal 6 karakter.' });
+    res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
+    return;
+  }
+  if (newPassword !== confirmPassword) {
+    res.status(400).json({ error: 'Konfirmasi kata sandi baru belum sama.' });
     return;
   }
 
-  const entry = passwordResetStore.get(rawEmail);
-  if (!entry || entry.expiresAt <= Date.now()) {
-    passwordResetStore.delete(rawEmail);
+  const check = validateResetOtpSubmission({ email: rawEmail, otp: cleanOtp, resetToken });
+  if (!check.ok) {
+    res.status(check.status).json({ error: check.error });
+    return;
+  }
+
+  const user = check.userId
+    ? db.users.find((u) => u.id === check.userId)
+    : db.users.find((u) => u.email.trim().toLowerCase() === rawEmail);
+
+  if (!user || (check.pwVersion && getUserPasswordVersion(user) !== check.pwVersion)) {
+    if (check.record) {
+      db.passwordResets = db.passwordResets.filter((e) => e.id !== check.record!.id);
+      saveDb();
+    }
     res.status(400).json({
-      error: 'Kode verifikasi tidak ditemukan atau sudah kedaluwarsa. Silakan kirim ulang kode.',
+      error: 'Kode OTP sudah tidak berlaku atau akun tidak ditemukan. Silakan kirim ulang kode.',
     });
     return;
   }
 
-  const candidateBuf = Buffer.from(hashPassword(cleanCode, entry.salt), 'hex');
-  const expectedBuf = Buffer.from(entry.codeHash, 'hex');
-  const matched =
-    candidateBuf.length === expectedBuf.length &&
-    crypto.timingSafeEqual(candidateBuf, expectedBuf);
-
-  if (!matched) {
-    entry.attemptsLeft -= 1;
-    if (entry.attemptsLeft <= 0) {
-      passwordResetStore.delete(rawEmail);
-    }
-    res.status(400).json({ error: 'Kode verifikasi tidak sesuai.' });
-    return;
-  }
-
-  const user = db.users.find((u) => u.id === entry.userId);
-  if (!user) {
-    passwordResetStore.delete(rawEmail);
-    res.status(404).json({ error: 'Akun pengguna tidak ditemukan.' });
-    return;
-  }
-
+  // Re-hash new password with fresh unique per-user salt (scrypt)
   const freshSalt = crypto.randomBytes(16).toString('hex');
   user.passwordSalt = freshSalt;
   user.passwordHash = hashPassword(newPassword, freshSalt);
 
-  // Invalidate existing sessions for security after password reset
+  // Revoke all old active sessions for this user
   db.sessions = db.sessions.filter((s) => s.userId !== user.id);
-  passwordResetStore.delete(rawEmail);
+
+  // Invalidate OTP record so it cannot be reused
+  db.passwordResets = db.passwordResets.filter(
+    (entry) => entry.email !== rawEmail && entry.userId !== user.id
+  );
+  resetCooldownByEmail.delete(rawEmail);
+
   recordAuthActivity({
     userId: user.id,
     activityType: 'password_reset',
     ownerName: user.ownerName,
     companyName: user.companyName,
     email: user.email,
+    personalPhone: user.personalPhone,
+    address: user.address,
     businessType: user.businessType,
     plan: user.plan,
     identifierUsed: user.email,
     status: 'success',
-    notes: 'Password akun diperbarui melalui verifikasi OTP email',
+    notes: 'Kata sandi diperbarui melalui verifikasi OTP email',
     deviceLabel: getRequestDevice(req),
     ipAddress: getRequestIp(req),
   });
 
   res.json({
     ok: true,
-    message: 'Password akun Anda berhasil diperbarui. Silakan masuk dengan password baru.',
+    message:
+      'Kata sandi Anda berhasil diperbarui. Silakan masuk menggunakan kata sandi baru Anda.',
   });
-});
+}
+
+app.post('/api/auth/reset-password', handleResetPasswordSubmit);
+app.post('/api/auth/forgot-password/reset', handleResetPasswordSubmit);
 
 // Auth: Tour Complete
 app.post('/api/auth/tour-complete', (req, res) => {
@@ -1275,6 +1434,18 @@ function isValidIsoDate(val: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(val);
 }
 
+function parsePositiveIntAmount(raw: unknown): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? Math.round(raw) : 0;
+  }
+  const str = String(raw ?? '').trim();
+  if (!str) return 0;
+  const digitsOnly = str.replace(/\D/g, '');
+  if (!digitsOnly) return 0;
+  const parsed = Number(digitsOnly);
+  return Number.isFinite(parsed) ? Math.round(parsed) : 0;
+}
+
 // Transactions: Create
 app.post('/api/transactions', (req, res) => {
   const user = getAuthUser(req);
@@ -1299,7 +1470,7 @@ app.post('/api/transactions', (req, res) => {
   const cleanDesc = String(description || '').trim();
   const cleanDebit = String(debitAccount || '').trim();
   const cleanCredit = String(creditAccount || '').trim();
-  const numAmount = Math.round(Number(amount));
+  const numAmount = parsePositiveIntAmount(amount);
   const validCategory = VALID_TX_CATEGORIES.includes(category) ? (category as TransactionCategory) : null;
   const validMethod: Transaction['paymentMethod'] =
     paymentMethod === 'bank' || paymentMethod === 'credit' ? paymentMethod : 'cash';
@@ -1379,7 +1550,7 @@ app.patch('/api/transactions/:id', (req, res) => {
   const nextDebit = debitAccount !== undefined ? String(debitAccount).trim() : existing.debitAccount;
   const nextCredit =
     creditAccount !== undefined ? String(creditAccount).trim() : existing.creditAccount;
-  const nextAmount = amount !== undefined ? Math.round(Number(amount)) : existing.amount;
+  const nextAmount = amount !== undefined ? parsePositiveIntAmount(amount) : existing.amount;
   const nextCategory =
     category !== undefined
       ? VALID_TX_CATEGORIES.includes(category)
@@ -1862,6 +2033,7 @@ app.get('/api/founder/overview', (req, res) => {
     appointments: sortedAppointments,
     liveRooms,
     authActivities: sortedAuthActivities,
+    lastExcelSyncAt,
   };
 
   res.json(payload);
@@ -1877,18 +2049,19 @@ app.get('/api/founder/auth-activities', (req, res) => {
   const activities = [...db.authActivities].sort((a, b) =>
     b.timestamp.localeCompare(a.timestamp)
   );
-  res.json({ activities });
+  res.json({ activities, lastExcelSyncAt });
 });
 
-// Founder Portal: Export Account Biodata, Password Encryption Status & Register/Login Activities as Excel (.xlsx)
+// Founder Portal: Export Account Biodata & Register/Login Activities as Excel (.xlsx)
 app.get('/api/founder/export-accounts-excel', async (req, res) => {
   const founder = getAuthFounder(req);
   if (!founder) {
     res.status(401).json({ error: 'Silakan login sebagai Founder terlebih dahulu.' });
     return;
   }
-  await syncAccountsExcelWorkbook();
   const buffer = await buildAccountsExcelBuffer();
+  await syncAccountsExcelWorkbook(buffer);
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.setHeader(
     'Content-Type',
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -2492,6 +2665,14 @@ wss.on('connection', (ws) => {
       }
 
       if (data.type === 'monitor:subscribe') {
+        const founderToken = String(data.token || '').trim();
+        const founder = findFounderByToken(founderToken);
+        if (!founder) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'monitor:unauthorized' }));
+          }
+          return;
+        }
         monitorSockets.add(ws);
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(
@@ -2905,4 +3086,8 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!IS_VERCEL) {
+  startServer();
+}
+
+export default app;

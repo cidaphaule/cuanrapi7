@@ -48,7 +48,9 @@ export function AuthView({ t, onAuthenticated, onFounderAuthenticated }: AuthVie
   const [forgotStep, setForgotStep] = useState<'email' | 'code' | 'reset'>('email');
   const [forgotEmail, setForgotEmail] = useState('');
   const [forgotCode, setForgotCode] = useState('');
-  const [forgotPreviewCode, setForgotPreviewCode] = useState('');
+  const [forgotResetToken, setForgotResetToken] = useState('');
+  const [forgotEmailConfigured, setForgotEmailConfigured] = useState<boolean | null>(null);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [forgotNewPassword, setForgotNewPassword] = useState('');
   const [forgotConfirmPassword, setForgotConfirmPassword] = useState('');
   const [showForgotNewPassword, setShowForgotNewPassword] = useState(false);
@@ -113,7 +115,68 @@ export function AuthView({ t, onAuthenticated, onFounderAuthenticated }: AuthVie
     if (mode === 'login') {
       void fetchCaptcha();
     }
+    if (mode === 'forgot') {
+      fetch('/api/auth/forgot-password/status', { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { configured?: boolean } | null) => {
+          if (typeof data?.configured === 'boolean') {
+            setForgotEmailConfigured(data.configured);
+          }
+        })
+        .catch(() => {
+          setForgotEmailConfigured(null);
+        });
+    }
   }, [mode, fetchCaptcha]);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldown]);
+
+  const computePasswordStrength = (pw: string): {
+    score: number;
+    label: string;
+    barClass: string;
+    textClass: string;
+  } => {
+    if (!pw) {
+      return { score: 0, label: '', barClass: 'bg-transparent', textClass: '' };
+    }
+    let score = 0;
+    if (pw.length >= 6) score += 1;
+    if (pw.length >= 8) score += 1;
+    if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score += 1;
+    if (/[0-9]/.test(pw) || /[^A-Za-z0-9]/.test(pw)) score += 1;
+
+    if (score <= 1) {
+      return {
+        score: 1,
+        label: t.auth.forgotStrengthWeak,
+        barClass: 'bg-red-500',
+        textClass: 'text-red-600 dark:text-red-400',
+      };
+    }
+    if (score <= 2) {
+      return {
+        score: 2,
+        label: t.auth.forgotStrengthMedium,
+        barClass: 'bg-amber-500',
+        textClass: 'text-amber-600 dark:text-amber-300',
+      };
+    }
+    return {
+      score: Math.min(4, score),
+      label: t.auth.forgotStrengthStrong,
+      barClass: 'bg-[#5eaf73]',
+      textClass: 'text-[#2d7a47] dark:text-[#5eaf73]',
+    };
+  };
+
+  const forgotPasswordStrength = computePasswordStrength(forgotNewPassword);
 
   const handleLoginSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -158,34 +221,44 @@ export function AuthView({ t, onAuthenticated, onFounderAuthenticated }: AuthVie
 
   const handleForgotSendCode = async (e?: FormEvent) => {
     if (e) e.preventDefault();
+    if (resendCooldown > 0) return;
     setError('');
     setSuccessNotice('');
-    const cleanEmail = forgotEmail.trim();
+    const cleanEmail = forgotEmail.trim().toLowerCase();
     if (!cleanEmail) return;
 
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/forgot-password/request', {
+      const res = await fetch('/api/auth/forgot-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: cleanEmail }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        code?: string;
         error?: string;
         message?: string;
-        previewCode?: string;
+        resetToken?: string;
+        cooldownSeconds?: number;
+        retryAfterSeconds?: number;
       };
       if (!res.ok) {
-        setError(data.error || 'Gagal mengirim kode verifikasi.');
+        if (data.code === 'EMAIL_NOT_CONFIGURED') {
+          setForgotEmailConfigured(false);
+        }
+        if (typeof data.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0) {
+          setResendCooldown(data.retryAfterSeconds);
+        }
+        setError(data.error || t.auth.forgotEmailNotConfigured);
         return;
       }
-      setForgotPreviewCode(data.previewCode || '');
+      setForgotEmailConfigured(true);
+      setForgotResetToken(data.resetToken || '');
       setForgotStep('code');
       setForgotCode('');
-      setSuccessNotice(
-        data.message || `Kode verifikasi 6 digit telah dikirim ke ${cleanEmail}.`
-      );
+      setResendCooldown(data.cooldownSeconds ?? 60);
+      setSuccessNotice(data.message || t.auth.forgotSentNote);
     } catch {
       setError('Gagal terhubung ke server.');
     } finally {
@@ -203,13 +276,14 @@ export function AuthView({ t, onAuthenticated, onFounderAuthenticated }: AuthVie
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          email: forgotEmail.trim(),
-          code: forgotCode.trim(),
+          email: forgotEmail.trim().toLowerCase(),
+          otp: forgotCode.trim(),
+          resetToken: forgotResetToken,
         }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
       if (!res.ok) {
-        setError(data.error || 'Kode verifikasi tidak sesuai.');
+        setError(data.error || 'Kode OTP tidak sesuai.');
         return;
       }
       setForgotStep('reset');
@@ -227,6 +301,10 @@ export function AuthView({ t, onAuthenticated, onFounderAuthenticated }: AuthVie
     setError('');
     setSuccessNotice('');
 
+    if (forgotNewPassword.length < 6) {
+      setError(t.auth.forgotStrengthHint);
+      return;
+    }
     if (forgotNewPassword !== forgotConfirmPassword) {
       setError(t.auth.forgotPasswordMismatch);
       return;
@@ -234,16 +312,22 @@ export function AuthView({ t, onAuthenticated, onFounderAuthenticated }: AuthVie
 
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/forgot-password/reset', {
+      const res = await fetch('/api/auth/reset-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          email: forgotEmail.trim(),
-          code: forgotCode.trim(),
+          email: forgotEmail.trim().toLowerCase(),
+          otp: forgotCode.trim(),
           newPassword: forgotNewPassword,
+          confirmPassword: forgotConfirmPassword,
+          resetToken: forgotResetToken,
         }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string; message?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        message?: string;
+      };
       if (!res.ok) {
         setError(data.error || 'Gagal memperbarui kata sandi.');
         return;
@@ -252,7 +336,8 @@ export function AuthView({ t, onAuthenticated, onFounderAuthenticated }: AuthVie
       setLoginPassword('');
       setForgotStep('email');
       setForgotCode('');
-      setForgotPreviewCode('');
+      setForgotResetToken('');
+      setResendCooldown(0);
       setForgotNewPassword('');
       setForgotConfirmPassword('');
       setMode('login');
@@ -311,7 +396,7 @@ export function AuthView({ t, onAuthenticated, onFounderAuthenticated }: AuthVie
     setSuccessNotice('');
     setForgotStep('email');
     setForgotCode('');
-    setForgotPreviewCode('');
+    setForgotResetToken('');
     if (loginAccount.includes('@')) {
       setForgotEmail(loginAccount.trim());
     }
@@ -397,6 +482,41 @@ export function AuthView({ t, onAuthenticated, onFounderAuthenticated }: AuthVie
               </div>
             </div>
 
+            {/* 3-Step Indicator */}
+            <div className="grid grid-cols-3 gap-2">
+              {(
+                [
+                  ['email', t.auth.forgotStepEmail],
+                  ['code', t.auth.forgotStepVerify],
+                  ['reset', t.auth.forgotStepReset],
+                ] as const
+              ).map(([stepKey, label], idx) => {
+                const stepOrder = forgotStep === 'email' ? 0 : forgotStep === 'code' ? 1 : 2;
+                const isActive = idx === stepOrder;
+                const isDone = idx < stepOrder;
+                return (
+                  <div
+                    key={stepKey}
+                    className={`rounded-lg border px-2 py-1.5 text-center text-[11px] font-semibold transition-colors ${
+                      isActive
+                        ? 'border-[#0a2472] bg-[#0a2472] text-white dark:border-[#5eaf73] dark:bg-[#5eaf73] dark:text-[#00072d]'
+                        : isDone
+                        ? 'border-[#5eaf73]/50 bg-[#5eaf73]/15 text-[#14532d] dark:text-[#5eaf73]'
+                        : 'border-[#0a2472]/15 dark:border-white/15 bg-white/60 dark:bg-[#00072d]/40 text-[#051650]/65 dark:text-white/60'
+                    }`}
+                  >
+                    {label}
+                  </div>
+                );
+              })}
+            </div>
+
+            {forgotEmailConfigured === false && (
+              <div className="rounded-xl border border-amber-400/60 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs leading-relaxed text-amber-900 dark:text-amber-200">
+                {t.auth.forgotEmailNotConfigured}
+              </div>
+            )}
+
             {forgotStep === 'email' && (
               <form onSubmit={handleForgotSendCode} className="space-y-4">
                 <div>
@@ -418,25 +538,26 @@ export function AuthView({ t, onAuthenticated, onFounderAuthenticated }: AuthVie
 
                 <button
                   type="submit"
-                  disabled={loading}
+                  disabled={loading || resendCooldown > 0}
                   className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0a2472] hover:bg-[#123499] dark:bg-[#1f47b2] dark:hover:bg-[#062ee6] py-3 text-sm font-semibold text-white transition-colors cursor-pointer disabled:opacity-60"
                 >
                   <Mail className="h-4 w-4" />
-                  <span>{loading ? t.auth.forgotSendingBtn : t.auth.forgotSendCodeBtn}</span>
+                  <span>
+                    {loading
+                      ? t.auth.forgotSendingBtn
+                      : resendCooldown > 0
+                      ? t.auth.forgotResendIn.replace('{s}', String(resendCooldown))
+                      : t.auth.forgotSendCodeBtn}
+                  </span>
                 </button>
               </form>
             )}
 
             {forgotStep === 'code' && (
               <form onSubmit={handleForgotVerifyCode} className="space-y-4">
-                {forgotPreviewCode && (
-                  <div className="rounded-xl border border-amber-400/60 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
-                    <span>{t.auth.forgotPreviewHint} </span>
-                    <strong className="font-mono-num text-sm tracking-widest">
-                      {forgotPreviewCode}
-                    </strong>
-                  </div>
-                )}
+                <p className="rounded-xl border border-[#0a2472]/15 dark:border-white/15 bg-white/75 dark:bg-[#00072d]/50 px-3.5 py-2.5 text-xs text-[#051650]/80 dark:text-[#eef3ff]/80">
+                  {t.auth.forgotSentNote}
+                </p>
 
                 <div>
                   <div className="flex items-center justify-between gap-2 mb-1.5">
@@ -445,11 +566,13 @@ export function AuthView({ t, onAuthenticated, onFounderAuthenticated }: AuthVie
                     </label>
                     <button
                       type="button"
-                      disabled={loading}
+                      disabled={loading || resendCooldown > 0}
                       onClick={() => void handleForgotSendCode()}
                       className="text-xs font-semibold text-[#123499] dark:text-[#5eaf73] hover:underline cursor-pointer disabled:opacity-50"
                     >
-                      {t.auth.forgotResendBtn}
+                      {resendCooldown > 0
+                        ? t.auth.forgotResendIn.replace('{s}', String(resendCooldown))
+                        : t.auth.forgotResendBtn}
                     </button>
                   </div>
                   <input
@@ -506,6 +629,32 @@ export function AuthView({ t, onAuthenticated, onFounderAuthenticated }: AuthVie
                         <Eye className="h-4 w-4" />
                       )}
                     </button>
+                  </div>
+
+                  {/* Password Strength Meter */}
+                  <div className="mt-2 space-y-1">
+                    <div className="grid grid-cols-4 gap-1.5 h-1.5">
+                      {[1, 2, 3, 4].map((level) => (
+                        <div
+                          key={level}
+                          className={`rounded-full transition-colors ${
+                            forgotPasswordStrength.score >= level
+                              ? forgotPasswordStrength.barClass
+                              : 'bg-[#0a2472]/10 dark:bg-white/15'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-[#051650]/65 dark:text-white/65">
+                        {t.auth.forgotStrengthHint}
+                      </span>
+                      {forgotPasswordStrength.label && (
+                        <span className={`font-bold shrink-0 ml-2 ${forgotPasswordStrength.textClass}`}>
+                          {t.auth.forgotStrengthLabel}: {forgotPasswordStrength.label}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
 

@@ -256,7 +256,17 @@ export interface TranslationDict {
     forgotSaveBtn: string;
     forgotSavingBtn: string;
     forgotBackToLogin: string;
-    forgotPreviewHint: string;
+    forgotEmailNotConfigured: string;
+    forgotResendIn: string;
+    forgotSentNote: string;
+    forgotStepEmail: string;
+    forgotStepVerify: string;
+    forgotStepReset: string;
+    forgotStrengthLabel: string;
+    forgotStrengthWeak: string;
+    forgotStrengthMedium: string;
+    forgotStrengthStrong: string;
+    forgotStrengthHint: string;
     forgotSuccessReset: string;
   };
   tour: {
@@ -792,7 +802,18 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       forgotSaveBtn: 'Simpan Kata Sandi Baru',
       forgotSavingBtn: 'Menyimpan...',
       forgotBackToLogin: 'Kembali ke Halaman Masuk',
-      forgotPreviewHint: 'Mode Preview (SMTP server belum diatur) — Kode verifikasi Anda:',
+      forgotEmailNotConfigured:
+        'Layanan pengiriman email OTP belum aktif. Silakan hubungi admin atau atur RESEND_API_KEY / SMTP pada Environment Variables server.',
+      forgotResendIn: 'Kirim Ulang ({s}d)',
+      forgotSentNote: 'Kode OTP berlaku 10 menit. Periksa kotak masuk dan folder Spam/Promosi.',
+      forgotStepEmail: '1. Email',
+      forgotStepVerify: '2. OTP',
+      forgotStepReset: '3. Sandi Baru',
+      forgotStrengthLabel: 'Kekuatan Sandi',
+      forgotStrengthWeak: 'Lemah',
+      forgotStrengthMedium: 'Sedang',
+      forgotStrengthStrong: 'Kuat',
+      forgotStrengthHint: 'Minimal 6 karakter. Gunakan kombinasi huruf besar, angka, atau simbol agar lebih aman.',
       forgotSuccessReset: 'Kata sandi berhasil diperbarui! Silakan masuk menggunakan kata sandi baru Anda.',
     },
     tour: {
@@ -1384,7 +1405,18 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       forgotSaveBtn: 'Save New Password',
       forgotSavingBtn: 'Saving...',
       forgotBackToLogin: 'Back to Sign In',
-      forgotPreviewHint: 'Preview Mode (SMTP not configured yet) — Your verification code:',
+      forgotEmailNotConfigured:
+        'OTP email delivery is not active yet. Please contact the admin or configure RESEND_API_KEY / SMTP in server Environment Variables.',
+      forgotResendIn: 'Resend ({s}s)',
+      forgotSentNote: 'The OTP expires in 10 minutes. Check both your inbox and Spam/Promotions folder.',
+      forgotStepEmail: '1. Email',
+      forgotStepVerify: '2. OTP',
+      forgotStepReset: '3. New Password',
+      forgotStrengthLabel: 'Password Strength',
+      forgotStrengthWeak: 'Weak',
+      forgotStrengthMedium: 'Medium',
+      forgotStrengthStrong: 'Strong',
+      forgotStrengthHint: 'Minimum 6 characters. Mix uppercase letters, numbers, or symbols for stronger protection.',
       forgotSuccessReset: 'Password updated successfully! Please sign in with your new password.',
     },
     tour: {
@@ -1976,7 +2008,18 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       forgotSaveBtn: '保存新密码',
       forgotSavingBtn: '正在保存...',
       forgotBackToLogin: '返回登录',
-      forgotPreviewHint: '预览模式（尚未配置 SMTP 邮件服务器）— 您的验证码：',
+      forgotEmailNotConfigured:
+        '邮箱 OTP 发送服务尚未启用。请联系管理员或在服务器环境变量中配置 RESEND_API_KEY / SMTP。',
+      forgotResendIn: '重新发送（{s}秒）',
+      forgotSentNote: '验证码有效期为 10 分钟，请同时查看收件箱与垃圾邮件文件夹。',
+      forgotStepEmail: '1. 邮箱',
+      forgotStepVerify: '2. 验证码',
+      forgotStepReset: '3. 新密码',
+      forgotStrengthLabel: '密码强度',
+      forgotStrengthWeak: '弱',
+      forgotStrengthMedium: '中',
+      forgotStrengthStrong: '强',
+      forgotStrengthHint: '至少 6 位字符，建议混合大小写字母、数字或符号以提高安全性。',
       forgotSuccessReset: '密码已成功更新！请使用新密码重新登录。',
     },
     tour: {

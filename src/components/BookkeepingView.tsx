@@ -50,6 +50,7 @@ interface BookkeepingViewProps {
   t: TranslationDict;
   user: UserProfile | null;
   token: string | null;
+  authLoading?: boolean;
   transactions: Transaction[];
   adjustments: BookkeepingAdjustments;
   initialTab?: BookTab;
@@ -74,6 +75,7 @@ export function BookkeepingView({
   t,
   user,
   token,
+  authLoading = false,
   transactions,
   adjustments,
   initialTab,
@@ -89,6 +91,7 @@ export function BookkeepingView({
   const currentYear = today.slice(0, 4);
 
   const [activeTab, setActiveTab] = useState<BookTab>(initialTab ?? 'overview');
+  const [showHistoryAddForm, setShowHistoryAddForm] = useState(false);
 
   useEffect(() => {
     if (initialTab) {
@@ -96,7 +99,7 @@ export function BookkeepingView({
     }
   }, [initialTab]);
 
-  // Quick-entry state
+  // Quick-entry state (restored from per-user draft so typed data is never lost)
   const [presetKey, setPresetKey] = useState<string>('cash_sales');
   const [customDesc, setCustomDesc] = useState<string>(ACCOUNTING_PRESETS[0].labels[language]);
   const [descEdited, setDescEdited] = useState(false);
@@ -106,9 +109,90 @@ export function BookkeepingView({
   const [notes, setNotes] = useState<string>('');
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
+  const [sessionExpiredError, setSessionExpiredError] = useState(false);
   const [formSuccess, setFormSuccess] = useState<{ text: string; hiddenByFilter: boolean } | null>(
     null
   );
+  const [draftLoadedForUserId, setDraftLoadedForUserId] = useState<string | null>(null);
+
+  const draftStorageKey = user ? `cuanrapi_tx_draft_${user.id}` : null;
+
+  useEffect(() => {
+    if (!draftStorageKey || !user) return;
+    if (draftLoadedForUserId === user.id) return;
+    try {
+      const raw = localStorage.getItem(draftStorageKey);
+      if (raw) {
+        const draft = JSON.parse(raw) as Partial<{
+          presetKey: string;
+          customDesc: string;
+          descEdited: boolean;
+          amountInput: string;
+          txDate: string;
+          paymentMethod: 'cash' | 'bank' | 'credit';
+          notes: string;
+        }>;
+        if (draft.presetKey && ACCOUNTING_PRESETS.some((p) => p.key === draft.presetKey)) {
+          setPresetKey(draft.presetKey);
+        }
+        if (typeof draft.customDesc === 'string' && draft.customDesc.trim()) {
+          setCustomDesc(draft.customDesc);
+        }
+        if (typeof draft.descEdited === 'boolean') setDescEdited(draft.descEdited);
+        if (typeof draft.amountInput === 'string') setAmountInput(draft.amountInput);
+        if (typeof draft.txDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(draft.txDate)) {
+          setTxDate(draft.txDate);
+        }
+        if (
+          draft.paymentMethod === 'cash' ||
+          draft.paymentMethod === 'bank' ||
+          draft.paymentMethod === 'credit'
+        ) {
+          setPaymentMethod(draft.paymentMethod);
+        }
+        if (typeof draft.notes === 'string') setNotes(draft.notes);
+      }
+    } catch {
+      // Ignore invalid draft JSON
+    }
+    setDraftLoadedForUserId(user.id);
+  }, [draftStorageKey, user, draftLoadedForUserId]);
+
+  useEffect(() => {
+    if (!draftStorageKey || !user || draftLoadedForUserId !== user.id) return;
+    try {
+      const hasDraftContent = Boolean(amountInput || notes || descEdited);
+      if (!hasDraftContent) {
+        localStorage.removeItem(draftStorageKey);
+      } else {
+        localStorage.setItem(
+          draftStorageKey,
+          JSON.stringify({
+            presetKey,
+            customDesc,
+            descEdited,
+            amountInput,
+            txDate,
+            paymentMethod,
+            notes,
+          })
+        );
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [
+    draftStorageKey,
+    user,
+    draftLoadedForUserId,
+    presetKey,
+    customDesc,
+    descEdited,
+    amountInput,
+    txDate,
+    paymentMethod,
+    notes,
+  ]);
 
   // History inline edit state
   const [editingTxId, setEditingTxId] = useState<string | null>(null);
@@ -120,22 +204,28 @@ export function BookkeepingView({
   const [editNotes, setEditNotes] = useState<string>('');
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState('');
+  const [historyError, setHistoryError] = useState('');
+  const [historySuccess, setHistorySuccess] = useState('');
 
   // History / report period filters
   const [filterDate, setFilterDate] = useState('');
   const [filterMonth, setFilterMonth] = useState('');
   const [filterYear, setFilterYear] = useState('');
 
-  // Period-end Adjustment inputs synced with persisted adjustments
+  // Period-end Adjustment inputs synced with persisted adjustments (never overwrite unsaved edits)
   const [depInput, setDepInput] = useState<number>(adjustments.depreciation || 0);
   const [accInput, setAccInput] = useState<number>(adjustments.accruedExpense || 0);
+  const [adjDirty, setAdjDirty] = useState(false);
   const [adjSaving, setAdjSaving] = useState(false);
   const [adjFeedback, setAdjFeedback] = useState<string>('');
+  const [adjError, setAdjError] = useState<string>('');
 
   useEffect(() => {
-    setDepInput(adjustments.depreciation || 0);
-    setAccInput(adjustments.accruedExpense || 0);
-  }, [adjustments.depreciation, adjustments.accruedExpense]);
+    if (!adjDirty) {
+      setDepInput(adjustments.depreciation || 0);
+      setAccInput(adjustments.accruedExpense || 0);
+    }
+  }, [adjustments.depreciation, adjustments.accruedExpense, adjDirty]);
 
   // Bluetooth printer state
   const [btSession, setBtSession] = useState<BluetoothPrinterSession | null>(null);
@@ -241,6 +331,19 @@ export function BookkeepingView({
     return { base, adj, grandTotal: base + adj };
   }, [chronologicalTransactions, adjustmentEntries]);
 
+  if (authLoading && !user) {
+    return (
+      <div className="mx-auto max-w-xl py-16 text-center">
+        <div className="rounded-2xl border border-[#0a2472]/15 dark:border-white/15 bg-[#eaf1ff] dark:bg-[#051650]/80 p-8 space-y-3">
+          <div className="mx-auto h-7 w-7 animate-spin rounded-full border-2 border-[#0a2472] dark:border-[#5eaf73] border-t-transparent" />
+          <p className="text-sm font-medium text-[#051650]/80 dark:text-[#eef3ff]/80">
+            Memuat data pembukuan Anda...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   if (!user || !token) {
     return (
       <div className="mx-auto max-w-xl py-16 text-center">
@@ -272,7 +375,10 @@ export function BookkeepingView({
   const handleCreateTransaction = async (e: FormEvent) => {
     e.preventDefault();
     setFormError('');
+    setSessionExpiredError(false);
     setFormSuccess(null);
+    setHistoryError('');
+    setHistorySuccess('');
 
     const numericAmount = Number(amountInput.replace(/\D/g, ''));
     if (!numericAmount || numericAmount <= 0) {
@@ -304,8 +410,10 @@ export function BookkeepingView({
       });
       const data = await res.json().catch(() => ({}));
       if (res.status === 401) {
-        setFormError('Sesi login Anda berakhir. Silakan login kembali.');
-        onGoToAuth();
+        setSessionExpiredError(true);
+        setFormError(
+          'Sesi login Anda perlu diperbarui. Tenang, angka & keterangan yang sudah diketik tetap tersimpan sebagai draft.'
+        );
         return;
       }
       if (!res.ok) {
@@ -320,16 +428,22 @@ export function BookkeepingView({
         (Boolean(filterMonth) && !savedTx.date.startsWith(filterMonth)) ||
         (Boolean(filterYear) && !savedTx.date.startsWith(filterYear));
 
-      setFormSuccess({
-        text: `Transaksi "${savedTx.description}" (${formatIDR(savedTx.amount)}) tersimpan · Debit: ${savedTx.debitAccount} | Kredit: ${savedTx.creditAccount}.`,
-        hiddenByFilter,
-      });
+      const msg = `Transaksi "${savedTx.description}" (${formatIDR(savedTx.amount)}) tersimpan · Debit: ${savedTx.debitAccount} | Kredit: ${savedTx.creditAccount}.`;
+      setFormSuccess({ text: msg, hiddenByFilter });
+      setHistorySuccess(msg);
       setAmountInput('');
       setNotes('');
       setDescEdited(false);
       setCustomDesc(activePreset.labels[language]);
+      if (draftStorageKey) {
+        try {
+          localStorage.removeItem(draftStorageKey);
+        } catch {
+          // Ignore storage error
+        }
+      }
     } catch {
-      setFormError('Gagal terhubung ke server.');
+      setFormError('Gagal terhubung ke server. Data yang Anda ketik tetap tersimpan di form.');
     } finally {
       setSaving(false);
     }
@@ -346,11 +460,16 @@ export function BookkeepingView({
     setEditMethod(tx.paymentMethod);
     setEditNotes(tx.notes || '');
     setEditError('');
+    setHistoryError('');
   };
 
   const handleSaveEdit = async (e: FormEvent, originalTx: Transaction) => {
     e.preventDefault();
     setEditError('');
+    setSessionExpiredError(false);
+    setHistoryError('');
+    setHistorySuccess('');
+
     const numericAmount = Number(editAmount.replace(/\D/g, ''));
     if (!numericAmount || numericAmount <= 0) {
       setEditError('Nominal harus lebih dari 0.');
@@ -393,40 +512,50 @@ export function BookkeepingView({
       });
       const data = await res.json().catch(() => ({}));
       if (res.status === 401) {
-        onGoToAuth();
+        setSessionExpiredError(true);
+        setEditError('Sesi login Anda berakhir. Silakan login kembali untuk menyimpan perubahan.');
         return;
       }
       if (!res.ok) {
         setEditError(data.error || 'Gagal memperbarui transaksi.');
         return;
       }
-      onTransactionUpdated(data.transaction as Transaction);
+      const updated = data.transaction as Transaction;
+      onTransactionUpdated(updated);
+      setHistorySuccess(`Perubahan transaksi "${updated.description}" berhasil disimpan.`);
       setEditingTxId(null);
     } catch {
-      setEditError('Gagal terhubung ke server.');
+      setEditError('Gagal terhubung ke server. Perubahan belum disimpan.');
     } finally {
       setEditSaving(false);
     }
   };
 
   const handleDelete = async (id: string) => {
+    setHistoryError('');
+    setHistorySuccess('');
     try {
       const res = await fetch(`/api/transactions/${id}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.status === 401) {
-        onGoToAuth();
+        setSessionExpiredError(true);
+        setHistoryError('Sesi login Anda berakhir. Silakan login kembali untuk menghapus transaksi.');
         return;
       }
-      if (res.ok) {
-        onTransactionDeleted(id);
-        if (editingTxId === id) {
-          setEditingTxId(null);
-        }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setHistoryError(data.error || 'Gagal menghapus transaksi.');
+        return;
       }
+      onTransactionDeleted(id);
+      if (editingTxId === id) {
+        setEditingTxId(null);
+      }
+      setHistorySuccess('Transaksi berhasil dihapus dan laporan telah diperbarui.');
     } catch {
-      // Ignore network error
+      setHistoryError('Gagal terhubung ke server saat menghapus transaksi.');
     }
   };
 
@@ -434,6 +563,8 @@ export function BookkeepingView({
     e.preventDefault();
     setAdjSaving(true);
     setAdjFeedback('');
+    setAdjError('');
+    setSessionExpiredError(false);
     try {
       const res = await fetch('/api/bookkeeping/adjustments', {
         method: 'PUT',
@@ -446,21 +577,23 @@ export function BookkeepingView({
           accruedExpense: Math.max(0, Math.round(Number(accInput) || 0)),
         }),
       });
-      if (res.status === 401) {
-        onGoToAuth();
-        return;
-      }
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setAdjFeedback(data.error || 'Gagal menyimpan jurnal penyesuaian.');
+      if (res.status === 401) {
+        setSessionExpiredError(true);
+        setAdjError('Sesi login Anda berakhir. Silakan login kembali untuk menyimpan penyesuaian.');
         return;
       }
+      if (!res.ok) {
+        setAdjError(data.error || 'Gagal menyimpan jurnal penyesuaian.');
+        return;
+      }
+      setAdjDirty(false);
       onAdjustmentsUpdated(data.adjustments as BookkeepingAdjustments);
       setAdjFeedback(
         'Jurnal penyesuaian berhasil disimpan dan disinkronkan ke Buku Besar, Neraca Saldo, Laba Rugi, serta Neraca.'
       );
     } catch {
-      setAdjFeedback('Koneksi gagal saat menyimpan penyesuaian.');
+      setAdjError('Koneksi gagal saat menyimpan penyesuaian. Angka Anda tetap tersimpan di form.');
     } finally {
       setAdjSaving(false);
     }
@@ -519,6 +652,205 @@ export function BookkeepingView({
       : m === 'credit'
       ? t.bookkeeping.creditMethod
       : t.bookkeeping.cashMethod;
+
+  const renderQuickEntryForm = (wrapperClassName: string) => (
+    <form onSubmit={handleCreateTransaction} className={wrapperClassName}>
+      <div>
+        <h2 className="font-display text-xl font-bold text-[#00072d] dark:text-white">
+          {t.bookkeeping.quickInputTitle}
+        </h2>
+        <p className="mt-1 text-xs md:text-sm text-[#051650]/75 dark:text-[#eef3ff]/75">
+          {t.bookkeeping.quickInputDesc}
+        </p>
+      </div>
+
+      {formError && (
+        <div className="rounded-xl border border-red-400/50 bg-red-50 dark:bg-red-950/50 p-3 text-xs font-medium text-red-700 dark:text-red-200 flex flex-wrap items-center justify-between gap-2">
+          <span>{formError}</span>
+          {sessionExpiredError && (
+            <button
+              type="button"
+              onClick={onGoToAuth}
+              className="rounded-lg bg-[#0a2472] px-3 py-1 text-[11px] font-semibold text-white cursor-pointer"
+            >
+              Login Kembali
+            </button>
+          )}
+        </div>
+      )}
+
+      {formSuccess && (
+        <div className="rounded-xl border border-[#5eaf73] bg-[#5eaf73]/15 p-3 text-xs font-medium text-[#14532d] dark:text-[#bbf7d0] space-y-2">
+          <div className="flex items-start gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-[#2d7a47] dark:text-[#5eaf73]" />
+            <span>{formSuccess.text}</span>
+          </div>
+          {formSuccess.hiddenByFilter && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#5eaf73]/30">
+              <span>Filter periode aktif sedang menyembunyikan tanggal transaksi ini.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  clearPeriodFilters();
+                  setFormSuccess(null);
+                }}
+                className="rounded-lg bg-[#0a2472] px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer"
+              >
+                Tampilkan Semua Periode
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Quick Preset Buttons tailored to UMKM businessType */}
+      <div>
+        <p className="text-xs font-semibold text-[#051650]/80 dark:text-[#eef3ff]/80 mb-2">
+          {t.bookkeeping.presetLabel}
+        </p>
+        <div className="flex flex-wrap gap-1.5 mb-3">
+          {suggestedKeys.map((key) => {
+            const p = ACCOUNTING_PRESETS.find((item) => item.key === key);
+            if (!p) return null;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => handleSelectPreset(key)}
+                className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  presetKey === key
+                    ? 'border-[#0a2472] bg-[#0a2472] text-white dark:bg-[#1f47b2]'
+                    : 'border-[#0a2472]/20 dark:border-white/20 bg-[#f6f8ff] dark:bg-[#00072d] text-[#051650] dark:text-[#eef3ff]'
+                }`}
+              >
+                {p.labels[language]}
+              </button>
+            );
+          })}
+        </div>
+
+        <select
+          value={presetKey}
+          onChange={(e) => handleSelectPreset(e.target.value)}
+          className="w-full rounded-xl border border-[#0a2472]/20 dark:border-white/20 bg-[#f8faff] dark:bg-[#00072d] px-3.5 py-2.5 text-sm text-[#00072d] dark:text-white"
+        >
+          {ACCOUNTING_PRESETS.map((p) => (
+            <option key={p.key} value={p.key}>
+              {p.labels[language]}
+            </option>
+          ))}
+        </select>
+
+        {/* Live resolved double-entry preview */}
+        <div className="mt-2 rounded-xl border border-[#0a2472]/15 dark:border-white/15 bg-white/80 dark:bg-[#00072d]/70 px-3 py-2 text-xs space-y-0.5">
+          <p className="text-[#051650]/75 dark:text-[#eef3ff]/75">
+            {activePreset.hint[language]}
+          </p>
+          <p className="font-mono-num font-semibold text-[#0a2472] dark:text-[#5eaf73]">
+            Debit: {resolvedAccounts.debitAccount} · Kredit: {resolvedAccounts.creditAccount}
+          </p>
+        </div>
+      </div>
+
+      <div>
+        <label className="block text-xs font-semibold text-[#00072d] dark:text-white mb-1.5">
+          Keterangan Transaksi
+        </label>
+        <input
+          type="text"
+          required
+          value={customDesc}
+          onChange={(e) => {
+            setCustomDesc(e.target.value);
+            setDescEdited(true);
+          }}
+          placeholder={activePreset.labels[language]}
+          className="w-full rounded-xl border border-[#0a2472]/20 dark:border-white/20 bg-white dark:bg-[#00072d] px-3.5 py-2.5 text-sm text-[#00072d] dark:text-white"
+        />
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <label className="block text-xs font-semibold text-[#00072d] dark:text-white mb-1.5">
+            {t.bookkeeping.amountLabel}
+          </label>
+          <input
+            type="text"
+            inputMode="numeric"
+            required
+            value={amountInput}
+            onChange={(e) => setAmountInput(e.target.value.replace(/\D/g, ''))}
+            placeholder="Contoh: 250000"
+            className="w-full font-mono-num rounded-xl border border-[#0a2472]/25 dark:border-white/25 bg-white dark:bg-[#00072d] px-4 py-2.5 text-base font-bold text-[#00072d] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#123499]"
+          />
+          {amountInput && (
+            <p className="mt-1 text-xs font-mono-num text-[#123499] dark:text-[#5eaf73]">
+              {formatIDR(Number(amountInput))}
+            </p>
+          )}
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold text-[#00072d] dark:text-white mb-1.5">
+            {t.bookkeeping.dateLabel}
+          </label>
+          <input
+            type="date"
+            required
+            value={txDate}
+            onChange={(e) => setTxDate(e.target.value)}
+            className="w-full rounded-xl border border-[#0a2472]/25 dark:border-white/25 bg-white dark:bg-[#00072d] px-3.5 py-2.5 text-sm text-[#00072d] dark:text-white"
+          />
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <label className="block text-xs font-semibold text-[#00072d] dark:text-white mb-1.5">
+            {t.bookkeeping.paymentMethodLabel}
+          </label>
+          <select
+            value={resolvedAccounts.effectivePaymentMethod}
+            disabled={activePreset.key === 'credit_sales'}
+            onChange={(e) => setPaymentMethod(e.target.value as 'cash' | 'bank' | 'credit')}
+            className="w-full rounded-xl border border-[#0a2472]/20 dark:border-white/20 bg-white dark:bg-[#00072d] px-3.5 py-2.5 text-sm text-[#00072d] dark:text-white disabled:opacity-75"
+          >
+            {activePreset.key !== 'credit_sales' && (
+              <>
+                <option value="cash">{t.bookkeeping.cashMethod}</option>
+                <option value="bank">{t.bookkeeping.bankMethod}</option>
+              </>
+            )}
+            {!NON_CREDIT_PRESET_KEYS.has(activePreset.key) && (
+              <option value="credit">{t.bookkeeping.creditMethod}</option>
+            )}
+          </select>
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold text-[#00072d] dark:text-white mb-1.5">
+            {t.bookkeeping.notesLabel}
+          </label>
+          <input
+            type="text"
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            placeholder="Contoh: Nota #102"
+            className="w-full rounded-xl border border-[#0a2472]/20 dark:border-white/20 bg-white dark:bg-[#00072d] px-3.5 py-2.5 text-sm text-[#00072d] dark:text-white"
+          />
+        </div>
+      </div>
+
+      <button
+        type="submit"
+        disabled={saving}
+        className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0a2472] hover:bg-[#123499] dark:bg-[#1f47b2] py-3 text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
+      >
+        <Plus className="h-4 w-4" />
+        <span>{saving ? 'Menyimpan...' : t.bookkeeping.saveEntryBtn}</span>
+      </button>
+    </form>
+  );
 
   return (
     <div className="space-y-8 pb-16 print-only-full">
@@ -734,198 +1066,9 @@ export function BookkeepingView({
       {activeTab === 'overview' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Quick Nominal-First Input Form */}
-          <form
-            onSubmit={handleCreateTransaction}
-            className="lg:col-span-6 min-w-0 rounded-2xl border border-[#0a2472]/15 dark:border-white/15 bg-[#eaf1ff] dark:bg-[#051650]/80 p-4 sm:p-6 space-y-5"
-          >
-            <div>
-              <h2 className="font-display text-xl font-bold text-[#00072d] dark:text-white">
-                {t.bookkeeping.quickInputTitle}
-              </h2>
-              <p className="mt-1 text-xs md:text-sm text-[#051650]/75 dark:text-[#eef3ff]/75">
-                {t.bookkeeping.quickInputDesc}
-              </p>
-            </div>
-
-            {formError && (
-              <div className="rounded-xl border border-red-400/50 bg-red-50 dark:bg-red-950/50 p-3 text-xs font-medium text-red-700 dark:text-red-200">
-                {formError}
-              </div>
-            )}
-
-            {formSuccess && (
-              <div className="rounded-xl border border-[#5eaf73] bg-[#5eaf73]/15 p-3 text-xs font-medium text-[#14532d] dark:text-[#bbf7d0] space-y-2">
-                <div className="flex items-start gap-2">
-                  <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-[#2d7a47] dark:text-[#5eaf73]" />
-                  <span>{formSuccess.text}</span>
-                </div>
-                {formSuccess.hiddenByFilter && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#5eaf73]/30">
-                    <span>Filter periode aktif sedang menyembunyikan tanggal transaksi ini.</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        clearPeriodFilters();
-                        setFormSuccess(null);
-                      }}
-                      className="rounded-lg bg-[#0a2472] px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer"
-                    >
-                      Tampilkan Semua Periode
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Quick Preset Buttons tailored to UMKM businessType */}
-            <div>
-              <p className="text-xs font-semibold text-[#051650]/80 dark:text-[#eef3ff]/80 mb-2">
-                {t.bookkeeping.presetLabel}
-              </p>
-              <div className="flex flex-wrap gap-1.5 mb-3">
-                {suggestedKeys.map((key) => {
-                  const p = ACCOUNTING_PRESETS.find((item) => item.key === key);
-                  if (!p) return null;
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => handleSelectPreset(key)}
-                      className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                        presetKey === key
-                          ? 'border-[#0a2472] bg-[#0a2472] text-white dark:bg-[#1f47b2]'
-                          : 'border-[#0a2472]/20 dark:border-white/20 bg-[#f6f8ff] dark:bg-[#00072d] text-[#051650] dark:text-[#eef3ff]'
-                      }`}
-                    >
-                      {p.labels[language]}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <select
-                value={presetKey}
-                onChange={(e) => handleSelectPreset(e.target.value)}
-                className="w-full rounded-xl border border-[#0a2472]/20 dark:border-white/20 bg-[#f8faff] dark:bg-[#00072d] px-3.5 py-2.5 text-sm text-[#00072d] dark:text-white"
-              >
-                {ACCOUNTING_PRESETS.map((p) => (
-                  <option key={p.key} value={p.key}>
-                    {p.labels[language]}
-                  </option>
-                ))}
-              </select>
-
-              {/* Live resolved double-entry preview */}
-              <div className="mt-2 rounded-xl border border-[#0a2472]/15 dark:border-white/15 bg-white/80 dark:bg-[#00072d]/70 px-3 py-2 text-xs space-y-0.5">
-                <p className="text-[#051650]/75 dark:text-[#eef3ff]/75">
-                  {activePreset.hint[language]}
-                </p>
-                <p className="font-mono-num font-semibold text-[#0a2472] dark:text-[#5eaf73]">
-                  Debit: {resolvedAccounts.debitAccount} · Kredit: {resolvedAccounts.creditAccount}
-                </p>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-[#00072d] dark:text-white mb-1.5">
-                Keterangan Transaksi
-              </label>
-              <input
-                type="text"
-                required
-                value={customDesc}
-                onChange={(e) => {
-                  setCustomDesc(e.target.value);
-                  setDescEdited(true);
-                }}
-                placeholder={activePreset.labels[language]}
-                className="w-full rounded-xl border border-[#0a2472]/20 dark:border-white/20 bg-white dark:bg-[#00072d] px-3.5 py-2.5 text-sm text-[#00072d] dark:text-white"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs font-semibold text-[#00072d] dark:text-white mb-1.5">
-                  {t.bookkeeping.amountLabel}
-                </label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  required
-                  value={amountInput}
-                  onChange={(e) => setAmountInput(e.target.value.replace(/\D/g, ''))}
-                  placeholder="Contoh: 250000"
-                  className="w-full font-mono-num rounded-xl border border-[#0a2472]/25 dark:border-white/25 bg-white dark:bg-[#00072d] px-4 py-2.5 text-base font-bold text-[#00072d] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#123499]"
-                />
-                {amountInput && (
-                  <p className="mt-1 text-xs font-mono-num text-[#123499] dark:text-[#5eaf73]">
-                    {formatIDR(Number(amountInput))}
-                  </p>
-                )}
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#00072d] dark:text-white mb-1.5">
-                  {t.bookkeeping.dateLabel}
-                </label>
-                <input
-                  type="date"
-                  required
-                  value={txDate}
-                  onChange={(e) => setTxDate(e.target.value)}
-                  className="w-full rounded-xl border border-[#0a2472]/25 dark:border-white/25 bg-white dark:bg-[#00072d] px-3.5 py-2.5 text-sm text-[#00072d] dark:text-white"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs font-semibold text-[#00072d] dark:text-white mb-1.5">
-                  {t.bookkeeping.paymentMethodLabel}
-                </label>
-                <select
-                  value={resolvedAccounts.effectivePaymentMethod}
-                  disabled={activePreset.key === 'credit_sales'}
-                  onChange={(e) =>
-                    setPaymentMethod(e.target.value as 'cash' | 'bank' | 'credit')
-                  }
-                  className="w-full rounded-xl border border-[#0a2472]/20 dark:border-white/20 bg-white dark:bg-[#00072d] px-3.5 py-2.5 text-sm text-[#00072d] dark:text-white disabled:opacity-75"
-                >
-                  {activePreset.key !== 'credit_sales' && (
-                    <>
-                      <option value="cash">{t.bookkeeping.cashMethod}</option>
-                      <option value="bank">{t.bookkeeping.bankMethod}</option>
-                    </>
-                  )}
-                  {!NON_CREDIT_PRESET_KEYS.has(activePreset.key) && (
-                    <option value="credit">{t.bookkeeping.creditMethod}</option>
-                  )}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#00072d] dark:text-white mb-1.5">
-                  {t.bookkeeping.notesLabel}
-                </label>
-                <input
-                  type="text"
-                  value={notes}
-                  onChange={(e) => setNotes(e.target.value)}
-                  placeholder="Contoh: Nota #102"
-                  className="w-full rounded-xl border border-[#0a2472]/20 dark:border-white/20 bg-white dark:bg-[#00072d] px-3.5 py-2.5 text-sm text-[#00072d] dark:text-white"
-                />
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={saving}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0a2472] hover:bg-[#123499] dark:bg-[#1f47b2] py-3 text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
-            >
-              <Plus className="h-4 w-4" />
-              <span>{saving ? 'Menyimpan...' : t.bookkeeping.saveEntryBtn}</span>
-            </button>
-          </form>
+          {renderQuickEntryForm(
+            'lg:col-span-6 min-w-0 rounded-2xl border border-[#0a2472]/15 dark:border-white/15 bg-[#eaf1ff] dark:bg-[#051650]/80 p-4 sm:p-6 space-y-5'
+          )}
 
           {/* Instant Reconciled Profit & Balance Snapshot */}
           <div className="lg:col-span-6 min-w-0 rounded-2xl border border-[#0a2472]/15 dark:border-white/15 bg-[#eaf1ff] dark:bg-[#051650]/80 p-4 sm:p-6 space-y-5">
@@ -1024,7 +1167,58 @@ export function BookkeepingView({
       )}
 
       {activeTab === 'history' && (
-        <div className="rounded-2xl border border-[#0a2472]/15 dark:border-white/15 bg-[#eaf1ff] dark:bg-[#051650]/80 overflow-hidden">
+        <div className="space-y-4">
+          <div className="no-print flex flex-wrap items-center justify-between gap-3">
+            <h2 className="font-display text-lg font-bold text-[#00072d] dark:text-white">
+              {t.bookkeeping.tabs.history} ({newestFirstTransactions.length})
+            </h2>
+            <button
+              type="button"
+              onClick={() => setShowHistoryAddForm((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#0a2472] hover:bg-[#123499] dark:bg-[#1f47b2] px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+            >
+              {showHistoryAddForm ? <X className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
+              <span>{showHistoryAddForm ? 'Tutup Form' : 'Tambah Transaksi'}</span>
+            </button>
+          </div>
+
+          {historyError && (
+            <div className="no-print rounded-xl border border-red-400/50 bg-red-50 dark:bg-red-950/50 px-4 py-3 text-xs font-medium text-red-700 dark:text-red-200 flex flex-wrap items-center justify-between gap-2">
+              <span>{historyError}</span>
+              {sessionExpiredError && (
+                <button
+                  type="button"
+                  onClick={onGoToAuth}
+                  className="rounded-lg bg-[#0a2472] px-3 py-1 text-[11px] font-semibold text-white cursor-pointer"
+                >
+                  Login Kembali
+                </button>
+              )}
+            </div>
+          )}
+
+          {historySuccess && (
+            <div className="no-print rounded-xl border border-[#5eaf73] bg-[#5eaf73]/15 px-4 py-3 text-xs font-semibold text-[#14532d] dark:text-[#bbf7d0] flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 text-[#2d7a47] dark:text-[#5eaf73] shrink-0" />
+                <span>{historySuccess}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setHistorySuccess('')}
+                className="text-xs font-bold opacity-75 hover:opacity-100 cursor-pointer"
+              >
+                ×
+              </button>
+            </div>
+          )}
+
+          {showHistoryAddForm &&
+            renderQuickEntryForm(
+              'no-print rounded-2xl border border-[#0a2472]/20 dark:border-white/20 bg-[#eaf1ff] dark:bg-[#051650]/90 p-4 sm:p-6 space-y-5'
+            )}
+
+          <div className="rounded-2xl border border-[#0a2472]/15 dark:border-white/15 bg-[#eaf1ff] dark:bg-[#051650]/80 overflow-hidden">
           {newestFirstTransactions.length === 0 ? (
             <p className="p-8 text-center text-sm text-[#051650]/70 dark:text-[#eef3ff]/70">
               {t.bookkeeping.noTransactions}
@@ -1265,6 +1459,7 @@ export function BookkeepingView({
               </table>
             </div>
           )}
+          </div>
         </div>
       )}
 
@@ -1521,6 +1716,21 @@ export function BookkeepingView({
             </p>
           </div>
 
+          {adjError && (
+            <div className="rounded-xl border border-red-400/50 bg-red-50 dark:bg-red-950/50 px-4 py-3 text-xs font-semibold text-red-700 dark:text-red-200 flex flex-wrap items-center justify-between gap-2">
+              <span>{adjError}</span>
+              {sessionExpiredError && (
+                <button
+                  type="button"
+                  onClick={onGoToAuth}
+                  className="rounded-lg bg-[#0a2472] px-3 py-1 text-[11px] font-semibold text-white cursor-pointer"
+                >
+                  Login Kembali
+                </button>
+              )}
+            </div>
+          )}
+
           {adjFeedback && (
             <div className="rounded-xl border border-[#5eaf73] bg-[#5eaf73]/15 px-4 py-3 text-xs font-semibold text-[#14532d] dark:text-[#bbf7d0]">
               {adjFeedback}
@@ -1537,7 +1747,10 @@ export function BookkeepingView({
                   type="number"
                   min={0}
                   value={depInput}
-                  onChange={(e) => setDepInput(Math.max(0, Number(e.target.value)))}
+                  onChange={(e) => {
+                    setAdjDirty(true);
+                    setDepInput(Math.max(0, Number(e.target.value) || 0));
+                  }}
                   className="w-full font-mono-num rounded-xl border border-[#0a2472]/20 dark:border-white/20 bg-[#f8faff] dark:bg-[#00072d] px-4 py-2.5 text-sm"
                 />
               </div>
@@ -1549,7 +1762,10 @@ export function BookkeepingView({
                   type="number"
                   min={0}
                   value={accInput}
-                  onChange={(e) => setAccInput(Math.max(0, Number(e.target.value)))}
+                  onChange={(e) => {
+                    setAdjDirty(true);
+                    setAccInput(Math.max(0, Number(e.target.value) || 0));
+                  }}
                   className="w-full font-mono-num rounded-xl border border-[#0a2472]/20 dark:border-white/20 bg-[#f8faff] dark:bg-[#00072d] px-4 py-2.5 text-sm"
                 />
               </div>
