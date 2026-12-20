@@ -26,7 +26,8 @@ interface PackagesAndConsultationViewProps {
   user: UserProfile | null;
   token: string | null;
   transactions: Transaction[];
-  onUserUpdated: (user: UserProfile) => void;
+  onUserUpdated: (user: UserProfile, nextToken?: string) => void;
+  onRefreshProfile?: () => Promise<UserProfile | null>;
   onGoToAuth: () => void;
 }
 
@@ -57,6 +58,7 @@ export function PackagesAndConsultationView({
   token,
   transactions,
   onUserUpdated,
+  onRefreshProfile,
   onGoToAuth,
 }: PackagesAndConsultationViewProps) {
   const packages: PackageDef[] = useMemo(
@@ -97,7 +99,9 @@ export function PackagesAndConsultationView({
   );
   const [barcodeDirected, setBarcodeDirected] = useState(false);
   const [paying, setPaying] = useState(false);
+  const payLockRef = useRef(false);
   const [payNotice, setPayNotice] = useState('');
+  const [payError, setPayError] = useState('');
 
   // Consultation state (strictly client user view; Founders have separate login & portal)
   const [appointments, setAppointments] = useState<Appointment[]>([]);
@@ -287,10 +291,22 @@ export function PackagesAndConsultationView({
 
   const handleConfirmPayment = async (e: FormEvent) => {
     e.preventDefault();
-    if (!checkoutPlan || !token) return;
+    if (payLockRef.current || paying) return;
+    if (!checkoutPlan) {
+      setPayError('Silakan pilih paket terlebih dahulu sebelum mengonfirmasi pembayaran.');
+      return;
+    }
+    if (!token || !user) {
+      setPayError('Sesi login Anda tidak ditemukan. Silakan masuk terlebih dahulu.');
+      return;
+    }
+
+    payLockRef.current = true;
     setBarcodeDirected(true);
     setPaying(true);
     setPayNotice('');
+    setPayError('');
+
     try {
       const res = await fetch('/api/subscription/pay', {
         method: 'POST',
@@ -300,17 +316,52 @@ export function PackagesAndConsultationView({
         },
         body: JSON.stringify({
           plan: checkoutPlan.id,
+          planId: checkoutPlan.id,
+          amount: checkoutPlan.price,
           paymentMethod: 'qris_barcode',
         }),
       });
-      const data = await res.json();
-      if (res.ok && data.user) {
-        onUserUpdated(data.user);
-        setPayNotice(`${t.packages.paySuccess} (${data.receiptId})`);
-        setCheckoutPlanId(null);
-        setBarcodeDirected(false);
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok) {
+        if (res.status === 401) {
+          setPayError(
+            data.error || 'Sesi login Anda telah berakhir. Silakan login kembali untuk mengaktifkan paket.'
+          );
+        } else {
+          setPayError(
+            data.error || `Gagal mengaktifkan ${checkoutPlan.name} (kode ${res.status}). Silakan coba lagi.`
+          );
+        }
+        return;
       }
+
+      if (!data?.user) {
+        setPayError('Respons server tidak lengkap saat mengaktifkan paket. Silakan muat ulang halaman.');
+        return;
+      }
+
+      const returnedToken =
+        typeof data?.session?.token === 'string' && data.session.token.trim()
+          ? data.session.token.trim()
+          : undefined;
+      // Immediately update active user/session state & localStorage
+      onUserUpdated(data.user as UserProfile, returnedToken);
+      // Re-fetch authoritative profile from /api/auth/me so all UI sections stay in sync
+      await onRefreshProfile?.();
+
+      const invoiceLabel = data.receiptId ? ` (Invoice: ${data.receiptId})` : '';
+      setPayNotice(
+        `${t.packages.paySuccess} — ${checkoutPlan.name} (${formatIDR(checkoutPlan.price)})${invoiceLabel}`
+      );
+      setCheckoutPlanId(null);
+      setBarcodeDirected(false);
+    } catch {
+      setPayError(
+        'Gagal terhubung ke server saat aktivasi paket. Periksa koneksi internet Anda lalu coba lagi.'
+      );
     } finally {
+      payLockRef.current = false;
       setPaying(false);
     }
   };
@@ -443,9 +494,27 @@ export function PackagesAndConsultationView({
           )}
         </div>
 
+        {payError && (
+          <div
+            role="alert"
+            className="rounded-xl border border-red-400/60 bg-red-50 dark:bg-red-950/50 px-4 py-3 text-sm font-medium text-red-700 dark:text-red-200 flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>{payError}</span>
+            {!token && (
+              <button
+                type="button"
+                onClick={onGoToAuth}
+                className="rounded-lg bg-[#0a2472] px-3 py-1 text-xs font-semibold text-white cursor-pointer"
+              >
+                Login
+              </button>
+            )}
+          </div>
+        )}
+
         {payNotice && (
           <div className="rounded-xl border border-[#5eaf73] bg-[#5eaf73]/15 px-4 py-3 text-sm font-semibold text-[#00072d] dark:text-white flex items-center gap-2">
-            <CheckCircle2 className="h-5 w-5 text-[#5eaf73]" />
+            <CheckCircle2 className="h-5 w-5 text-[#5eaf73] shrink-0" />
             <span>{payNotice}</span>
           </div>
         )}
@@ -498,8 +567,10 @@ export function PackagesAndConsultationView({
                     }
                     setCheckoutPlanId(pkg.id);
                     setBarcodeDirected(false);
+                    setPayError('');
+                    setPayNotice('');
                   }}
-                  disabled={isCurrent}
+                  disabled={isCurrent || paying}
                   className={`mt-6 w-full rounded-xl py-3 text-sm font-semibold transition-colors cursor-pointer ${
                     isCurrent
                       ? 'bg-[#5eaf73]/25 text-[#00072d] dark:text-white cursor-default'
@@ -539,11 +610,13 @@ export function PackagesAndConsultationView({
                 <button
                   key={tier.id}
                   type="button"
+                  disabled={paying}
                   onClick={() => {
                     setCheckoutPlanId(tier.id);
                     setBarcodeDirected(true);
+                    setPayError('');
                   }}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-bold font-mono-num transition-colors cursor-pointer ${
+                  className={`rounded-lg px-3 py-1.5 text-xs font-bold font-mono-num transition-colors cursor-pointer disabled:opacity-60 ${
                     checkoutPlan.id === tier.id
                       ? 'bg-[#0a2472] text-white dark:bg-[#5eaf73] dark:text-[#00072d]'
                       : 'border border-[#0a2472]/20 dark:border-white/20 bg-white dark:bg-[#00072d] text-[#00072d] dark:text-white'
@@ -627,21 +700,36 @@ export function PackagesAndConsultationView({
               </div>
             </div>
 
+            {payError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-400/60 bg-red-50 dark:bg-red-950/50 px-4 py-3 text-xs font-semibold text-red-700 dark:text-red-200"
+              >
+                {payError}
+              </div>
+            )}
+
             <div className="flex flex-wrap gap-3">
               <button
                 type="submit"
                 disabled={paying}
-                className="rounded-xl bg-[#5eaf73] hover:bg-[#4e9961] px-6 py-3 text-sm font-semibold text-[#00072d] cursor-pointer disabled:opacity-60"
+                aria-busy={paying}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#5eaf73] hover:bg-[#4e9961] px-6 py-3 text-sm font-semibold text-[#00072d] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                {t.packages.confirmPayBtn}
+                {paying && (
+                  <span className="h-4 w-4 animate-spin rounded-full border-2 border-[#00072d] border-t-transparent" />
+                )}
+                <span>{paying ? 'Mengaktifkan Paket...' : t.packages.confirmPayBtn}</span>
               </button>
               <button
                 type="button"
+                disabled={paying}
                 onClick={() => {
                   setCheckoutPlanId(null);
                   setBarcodeDirected(false);
+                  setPayError('');
                 }}
-                className="rounded-xl border border-[#0a2472]/20 dark:border-white/20 px-5 py-3 text-sm font-medium cursor-pointer"
+                className="rounded-xl border border-[#0a2472]/20 dark:border-white/20 px-5 py-3 text-sm font-medium cursor-pointer disabled:opacity-60"
               >
                 {t.packages.cancelBtn}
               </button>

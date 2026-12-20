@@ -121,7 +121,16 @@ export default function App() {
       return null;
     }
   });
-  const [user, setUser] = useState<UserProfile | null>(null);
+  const [user, setUser] = useState<UserProfile | null>(() => {
+    try {
+      const savedToken = localStorage.getItem('cuanrapi_token');
+      if (!savedToken) return null;
+      const savedUser = localStorage.getItem('cuanrapi_user');
+      return savedUser ? (JSON.parse(savedUser) as UserProfile) : null;
+    } catch {
+      return null;
+    }
+  });
   const [authLoading, setAuthLoading] = useState<boolean>(() => {
     try {
       return Boolean(localStorage.getItem('cuanrapi_token'));
@@ -200,10 +209,49 @@ export default function App() {
     }
   }, [bookkeepingTab]);
 
+  const applyUserProfile = (nextUser: UserProfile | null, nextToken?: string) => {
+    setUser(nextUser);
+    try {
+      if (nextUser) {
+        localStorage.setItem('cuanrapi_user', JSON.stringify(nextUser));
+      } else {
+        localStorage.removeItem('cuanrapi_user');
+      }
+      if (nextToken) {
+        localStorage.setItem('cuanrapi_token', nextToken);
+        setToken(nextToken);
+      }
+    } catch {
+      // Ignore storage error
+    }
+  };
+
+  const refreshActiveProfile = async (): Promise<UserProfile | null> => {
+    if (!token) return null;
+    try {
+      const res = await fetch('/api/auth/me', {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      if (res.status === 401) {
+        return null;
+      }
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      if (data?.user) {
+        applyUserProfile(data.user as UserProfile);
+        return data.user as UserProfile;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
   // Global cross-device WebSocket sync for logged-in users across all tabs & devices
   useGlobalSync({
     token,
-    onUserUpdated: (syncedUser) => setUser(syncedUser),
+    onUserUpdated: (syncedUser) => applyUserProfile(syncedUser),
     onFullTransactionsSync: (syncedTxs) => setTransactions(sortTransactionsNewest(syncedTxs)),
     onTransactionCreated: (newTx) => {
       setTransactions((prev) =>
@@ -226,7 +274,7 @@ export default function App() {
     },
     onSessionInvalid: () => {
       setToken(null);
-      setUser(null);
+      applyUserProfile(null);
       setTransactions([]);
       setAdjustments({ depreciation: 0, accruedExpense: 0 });
       try {
@@ -263,7 +311,7 @@ export default function App() {
       })
       .then((data) => {
         if (cancelled || !data?.user) return;
-        setUser(data.user);
+        applyUserProfile(data.user as UserProfile);
         return Promise.all([
           fetch('/api/transactions', {
             headers: { Authorization: `Bearer ${token}` },
@@ -289,7 +337,7 @@ export default function App() {
         if (cancelled) return;
         if (err instanceof Error && err.message === 'unauthorized') {
           setToken(null);
-          setUser(null);
+          applyUserProfile(null);
           setTransactions([]);
           setAdjustments({ depreciation: 0, accruedExpense: 0 });
           try {
@@ -349,7 +397,7 @@ export default function App() {
     isNewRegistration?: boolean
   ) => {
     setToken(newToken);
-    setUser(profile);
+    applyUserProfile(profile);
     try {
       localStorage.setItem('cuanrapi_token', newToken);
     } catch {
@@ -372,7 +420,7 @@ export default function App() {
       }).catch(() => {});
     }
     setToken(null);
-    setUser(null);
+    applyUserProfile(null);
     setTransactions([]);
     setAdjustments({ depreciation: 0, accruedExpense: 0 });
     try {
@@ -646,7 +694,10 @@ export default function App() {
                     <User className="h-3.5 w-3.5" />
                   </span>
                   <span className="hidden md:inline max-w-[130px] truncate">{user.companyName}</span>
-                  <span className="md:hidden">{t.nav.profileMenu}</span>
+                  <span className="rounded-md bg-[#5eaf73] px-1.5 py-0.5 text-[10px] font-bold uppercase text-[#00072d]">
+                    {user.plan}
+                  </span>
+                  <span className="md:hidden sr-only">{t.nav.profileMenu}</span>
                   <ChevronDown
                     className={`h-3.5 w-3.5 transition-transform ${profileMenuOpen ? 'rotate-180' : ''}`}
                   />
@@ -695,6 +746,29 @@ export default function App() {
 
                         <dt className="text-[#051650]/70 dark:text-[#eef3ff]/65">{t.nav.biodataAddress}</dt>
                         <dd className="col-span-2 line-clamp-2 text-[11px]">{user.address}</dd>
+
+                        <dt className="text-[#051650]/70 dark:text-[#eef3ff]/65">Paket Aktif</dt>
+                        <dd className="col-span-2 font-bold uppercase text-[#0a2472] dark:text-[#5eaf73]">
+                          {user.plan}{' '}
+                          <span className="font-normal normal-case text-[#051650]/70 dark:text-[#eef3ff]/70">
+                            ({user.paymentStatus === 'active' ? 'Aktif Berbayar' : 'Trial'})
+                          </span>
+                        </dd>
+
+                        {user.planActivatedAt && (
+                          <>
+                            <dt className="text-[#051650]/70 dark:text-[#eef3ff]/65">Aktif Sejak</dt>
+                            <dd className="col-span-2 font-mono-num text-[11px]">
+                              {new Date(user.planActivatedAt).toLocaleString('id-ID', {
+                                day: '2-digit',
+                                month: 'short',
+                                year: 'numeric',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </dd>
+                          </>
+                        )}
                       </dl>
                     </div>
 
@@ -940,7 +1014,8 @@ export default function App() {
               user={user}
               token={token}
               transactions={transactions}
-              onUserUpdated={setUser}
+              onUserUpdated={applyUserProfile}
+              onRefreshProfile={refreshActiveProfile}
               onGoToAuth={() => navigate('auth')}
             />
           )}

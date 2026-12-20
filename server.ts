@@ -35,6 +35,7 @@ import type {
   FounderOverviewResponse,
   LiveRoomMonitor,
   PasswordResetRecord,
+  PaymentLogRecord,
   PlanBreakdownItem,
   RegisteredBusinessSummary,
   SafetyReport,
@@ -166,6 +167,7 @@ interface DatabaseSchema {
   safetyReports: SafetyReport[];
   authActivities: AuthActivityRecord[];
   passwordResets: PasswordResetRecord[];
+  paymentLogs: PaymentLogRecord[];
 }
 
 function ensureDataDir() {
@@ -188,6 +190,7 @@ function loadDb(): DatabaseSchema {
       safetyReports: [],
       authActivities: [],
       passwordResets: [],
+      paymentLogs: [],
     };
     fs.writeFileSync(DB_PATH, JSON.stringify(initial, null, 2), 'utf-8');
     return initial;
@@ -206,6 +209,7 @@ function loadDb(): DatabaseSchema {
       safetyReports: parsed.safetyReports ?? [],
       authActivities: parsed.authActivities ?? [],
       passwordResets: parsed.passwordResets ?? [],
+      paymentLogs: parsed.paymentLogs ?? [],
     };
 
     // Backfill registration history for existing accounts that predate authActivities
@@ -252,6 +256,7 @@ function loadDb(): DatabaseSchema {
       safetyReports: [],
       authActivities: [],
       passwordResets: [],
+      paymentLogs: [],
     };
   }
 }
@@ -282,12 +287,19 @@ const PLAN_LABELS_ID: Record<SubscriptionPlanId, string> = {
   lengkap: 'Paket Lengkap',
 };
 
+const PACKAGE_PRICES_IDR: Record<Exclude<SubscriptionPlanId, 'trial'>, number> = {
+  murah: 100000,
+  sedang: 250000,
+  lengkap: 500000,
+};
+
 const ACTIVITY_LABELS_ID: Record<AuthActivityType, string> = {
   register: 'Daftar Akun',
   login: 'Login Berhasil',
   login_failed: 'Login Gagal',
   logout: 'Keluar / Logout',
   password_reset: 'Reset Password',
+  plan_activated: 'Aktivasi Paket',
 };
 
 function formatDateTimeWib(isoString?: string): string {
@@ -325,6 +337,9 @@ async function buildAccountsExcelBuffer(): Promise<Buffer> {
     { header: 'Kategori Usaha', key: 'businessType', width: 22 },
     { header: 'Paket Aktif', key: 'plan', width: 16 },
     { header: 'Status Pembayaran', key: 'paymentStatus', width: 16 },
+    { header: 'Tanggal Aktif Paket (WIB)', key: 'planActivatedAt', width: 22 },
+    { header: 'Nominal Paket Terakhir', key: 'lastPaymentAmount', width: 20 },
+    { header: 'No. Invoice Terakhir', key: 'lastPaymentReceiptId', width: 18 },
     { header: 'Total Login', key: 'loginCount', width: 12 },
     { header: 'Login Terakhir (WIB)', key: 'lastLoginAt', width: 22 },
     { header: 'Tanggal Daftar (WIB)', key: 'createdAt', width: 22 },
@@ -362,6 +377,9 @@ async function buildAccountsExcelBuffer(): Promise<Buffer> {
         businessType: u.businessType,
         plan: PLAN_LABELS_ID[u.plan] || u.plan,
         paymentStatus: u.paymentStatus === 'active' ? 'Aktif Berbayar' : 'Masa Trial',
+        planActivatedAt: formatDateTimeWib(u.planActivatedAt),
+        lastPaymentAmount: u.lastPaymentAmount ? `Rp ${u.lastPaymentAmount.toLocaleString('id-ID')}` : '-',
+        lastPaymentReceiptId: u.lastPaymentReceiptId || '-',
         loginCount: u.loginCount ?? 0,
         lastLoginAt: formatDateTimeWib(u.lastLoginAt),
         createdAt: formatDateTimeWib(u.createdAt),
@@ -418,6 +436,49 @@ async function buildAccountsExcelBuffer(): Promise<Buffer> {
         deviceLabel: act.deviceLabel || '-',
         ipAddress: act.ipAddress || '-',
         notes: act.notes || '-',
+      });
+    });
+  }
+
+  const paymentsSheet = wb.addWorksheet('Riwayat Pembayaran Paket', {
+    views: [{ state: 'frozen', ySplit: 1 }],
+  });
+  paymentsSheet.columns = [
+    { header: 'No', key: 'no', width: 6 },
+    { header: 'Waktu Aktivasi (WIB)', key: 'activatedAt', width: 22 },
+    { header: 'No. Invoice', key: 'receiptId', width: 18 },
+    { header: 'Nama Perusahaan / Usaha', key: 'companyName', width: 26 },
+    { header: 'Nama Pemilik', key: 'ownerName', width: 22 },
+    { header: 'Email', key: 'email', width: 28 },
+    { header: 'Paket Sebelumnya', key: 'previousPlan', width: 18 },
+    { header: 'Paket Aktif Baru', key: 'plan', width: 18 },
+    { header: 'Nominal (IDR)', key: 'amount', width: 18 },
+    { header: 'Metode Pembayaran', key: 'paymentMethod', width: 18 },
+    { header: 'Status', key: 'status', width: 12 },
+  ];
+  headerStyle(paymentsSheet);
+
+  const sortedPayments = [...(db.paymentLogs ?? [])].sort((a, b) =>
+    b.activatedAt.localeCompare(a.activatedAt)
+  );
+  if (sortedPayments.length === 0) {
+    paymentsSheet.addRow({
+      receiptId: 'Belum ada transaksi aktivasi paket',
+    });
+  } else {
+    sortedPayments.forEach((pay, idx) => {
+      paymentsSheet.addRow({
+        no: idx + 1,
+        activatedAt: formatDateTimeWib(pay.activatedAt),
+        receiptId: pay.receiptId,
+        companyName: pay.companyName,
+        ownerName: pay.ownerName,
+        email: pay.email,
+        previousPlan: PLAN_LABELS_ID[pay.previousPlan] || pay.previousPlan,
+        plan: PLAN_LABELS_ID[pay.plan] || pay.plan,
+        amount: `Rp ${pay.amount.toLocaleString('id-ID')}`,
+        paymentMethod: 'QRIS Barcode',
+        status: 'Lunas / Aktif',
       });
     });
   }
@@ -1371,39 +1432,112 @@ app.post('/api/auth/tour-complete', (req, res) => {
   res.json({ user: sanitizeUser(user) });
 });
 
-// Subscription Payment (QRIS Barcode Only)
+// Subscription Payment & Instant Plan Activation (QRIS Barcode Only)
 app.post('/api/subscription/pay', (req, res) => {
+  const authHeader = req.headers.authorization;
+  const activeToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   const user = getAuthUser(req);
-  if (!user) {
-    res.status(401).json({ error: 'Silakan login terlebih dahulu.' });
+  if (!user || !activeToken) {
+    res.status(401).json({ error: 'Sesi login Anda tidak valid. Silakan login kembali terlebih dahulu.' });
     return;
   }
 
-  const { plan, paymentMethod } = req.body ?? {};
-  const validPlans: SubscriptionPlanId[] = ['murah', 'sedang', 'lengkap'];
-  if (!validPlans.includes(plan)) {
-    res.status(400).json({ error: 'Paket tidak valid.' });
+  const rawPlan = String(req.body?.plan ?? req.body?.planId ?? '').trim().toLowerCase();
+  const validPlans: Exclude<SubscriptionPlanId, 'trial'>[] = ['murah', 'sedang', 'lengkap'];
+  if (!validPlans.includes(rawPlan as Exclude<SubscriptionPlanId, 'trial'>)) {
+    res.status(400).json({ error: 'Kode paket tidak valid. Pilih Paket Murah, Sedang, atau Lengkap.' });
     return;
   }
-  if (paymentMethod && paymentMethod !== 'qris_barcode') {
+  const selectedPlan = rawPlan as Exclude<SubscriptionPlanId, 'trial'>;
+
+  const paymentMethod = req.body?.paymentMethod ? String(req.body.paymentMethod).trim() : 'qris_barcode';
+  if (paymentMethod !== 'qris_barcode') {
     res.status(400).json({ error: 'Pembayaran hanya tersedia melalui Barcode QRIS resmi CuanRapi.' });
     return;
   }
 
-  user.plan = plan;
+  // Always enforce authoritative server-side price (reject mismatched client amount if provided)
+  const expectedAmount = PACKAGE_PRICES_IDR[selectedPlan];
+  if (req.body?.amount !== undefined && req.body?.amount !== null && req.body?.amount !== '') {
+    const submittedAmount = parsePositiveIntAmount(req.body.amount);
+    if (submittedAmount !== expectedAmount) {
+      res.status(400).json({
+        error: `Nominal pembayaran tidak sesuai untuk ${PLAN_LABELS_ID[selectedPlan]} (seharusnya Rp ${expectedAmount.toLocaleString('id-ID')}).`,
+      });
+      return;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const previousPlan = user.plan;
+  const receiptId = `INV-${Date.now().toString().slice(-6)}-${crypto.randomInt(10, 99)}`;
+
+  // Persist updated package details on user record
+  user.plan = selectedPlan;
   user.paymentStatus = 'active';
   user.paymentMethod = 'qris_barcode';
-  saveDb();
-  void syncAccountsExcelWorkbook();
+  user.planActivatedAt = nowIso;
+  user.lastPaymentAmount = expectedAmount;
+  user.lastPaymentReceiptId = receiptId;
+
+  const paymentLog: PaymentLogRecord = {
+    id: crypto.randomUUID(),
+    receiptId,
+    userId: user.id,
+    companyName: user.companyName,
+    ownerName: user.ownerName,
+    email: user.email,
+    plan: selectedPlan,
+    previousPlan,
+    amount: expectedAmount,
+    paymentMethod: 'qris_barcode',
+    status: 'paid',
+    activatedAt: nowIso,
+  };
+  db.paymentLogs.push(paymentLog);
+
+  const sanitizedUser = sanitizeUser(user);
+
+  // Record Founder activity log (atomically saves DB, broadcasts to Founder WS, and syncs Excel workbook)
+  recordAuthActivity({
+    userId: user.id,
+    activityType: 'plan_activated',
+    ownerName: user.ownerName,
+    companyName: user.companyName,
+    email: user.email,
+    personalPhone: user.personalPhone,
+    address: user.address,
+    businessType: user.businessType,
+    plan: selectedPlan,
+    identifierUsed: receiptId,
+    status: 'success',
+    notes: `Aktivasi ${PLAN_LABELS_ID[selectedPlan]} (Rp ${expectedAmount.toLocaleString('id-ID')}) dari ${PLAN_LABELS_ID[previousPlan] || previousPlan} · Invoice ${receiptId}`,
+    deviceLabel: getRequestDevice(req),
+    ipAddress: getRequestIp(req),
+  });
+
+  // Sync updated profile across all logged-in devices & Founder console immediately
   broadcastToUserDevices(user.id, {
     type: 'sync:user-updated',
-    user: sanitizeUser(user),
+    user: sanitizedUser,
   });
   broadcastMonitorRefresh();
 
   res.json({
-    user: sanitizeUser(user),
-    receiptId: `INV-${Date.now().toString().slice(-6)}`,
+    ok: true,
+    user: sanitizedUser,
+    session: {
+      token: activeToken,
+      userId: user.id,
+      plan: selectedPlan,
+      paymentStatus: user.paymentStatus,
+      planActivatedAt: nowIso,
+      updatedAt: nowIso,
+    },
+    receiptId,
+    plan: selectedPlan,
+    amount: expectedAmount,
+    paymentLog,
   });
 });
 
@@ -1949,6 +2083,7 @@ app.get('/api/founder/overview', (req, res) => {
         consultCallLimit: u.plan === 'sedang' ? SEDANG_CONSULT_CALL_LIMIT : null,
         loginCount: u.loginCount ?? 0,
         lastLoginAt: u.lastLoginAt,
+        planActivatedAt: u.planActivatedAt,
         createdAt: u.createdAt,
       };
     })

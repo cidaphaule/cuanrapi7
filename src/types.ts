@@ -24,6 +24,9 @@ export interface UserProfile {
   trialExpiresAt: string;
   paymentStatus: 'trial' | 'active';
   paymentMethod?: 'qris_barcode';
+  planActivatedAt?: string;
+  lastPaymentAmount?: number;
+  lastPaymentReceiptId?: string;
   consultCallsUsed?: number;
   loginCount?: number;
   lastLoginAt?: string;
@@ -193,6 +196,7 @@ export interface RegisteredBusinessSummary {
   consultCallLimit?: number | null;
   loginCount?: number;
   lastLoginAt?: string;
+  planActivatedAt?: string;
   createdAt: string;
 }
 
@@ -240,7 +244,23 @@ export type AuthActivityType =
   | 'login'
   | 'login_failed'
   | 'logout'
-  | 'password_reset';
+  | 'password_reset'
+  | 'plan_activated';
+
+export interface PaymentLogRecord {
+  id: string;
+  receiptId: string;
+  userId: string;
+  companyName: string;
+  ownerName: string;
+  email: string;
+  plan: Exclude<SubscriptionPlanId, 'trial'>;
+  previousPlan: SubscriptionPlanId;
+  amount: number;
+  paymentMethod: 'qris_barcode';
+  status: 'paid';
+  activatedAt: string;
+}
 
 export interface AuthActivityRecord {
   id: string;

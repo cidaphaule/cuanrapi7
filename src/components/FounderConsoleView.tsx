@@ -1280,6 +1280,7 @@ export function FounderConsoleView({
                 ['login', 'Login Berhasil'],
                 ['login_failed', 'Login Gagal'],
                 ['password_reset', 'Reset Password'],
+                ['plan_activated', 'Aktivasi Paket'],
                 ['logout', 'Logout'],
               ] as const
             ).map(([key, label]) => (
@@ -1338,6 +1339,8 @@ export function FounderConsoleView({
                       ? 'Login Gagal'
                       : act.activityType === 'password_reset'
                       ? 'Reset Password'
+                      : act.activityType === 'plan_activated'
+                      ? 'Aktivasi Paket'
                       : 'Logout';
                   return (
                     <tr key={act.id} className="hover:bg-[#f4f7ff] dark:hover:bg-[#00072d]/40">
@@ -1356,7 +1359,7 @@ export function FounderConsoleView({
                           className={`inline-block rounded-md px-2 py-0.5 text-[10px] font-bold uppercase ${
                             act.activityType === 'register'
                               ? 'bg-[#123499]/15 text-[#123499] dark:bg-[#1f47b2]/40 dark:text-[#93c5fd]'
-                              : act.activityType === 'login'
+                              : act.activityType === 'login' || act.activityType === 'plan_activated'
                               ? 'bg-[#5eaf73]/20 text-[#2d7a47] dark:text-[#5eaf73]'
                               : act.activityType === 'login_failed'
                               ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
