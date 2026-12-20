@@ -56,6 +56,7 @@ export function FounderConsoleView({
   const [overview, setOverview] = useState<FounderOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [monitorConnected, setMonitorConnected] = useState(false);
+  const [sessionWarning, setSessionWarning] = useState(false);
 
   // Filters for business directory & ACC appointment queue
   const [searchQuery, setSearchQuery] = useState('');
@@ -126,10 +127,11 @@ export function FounderConsoleView({
         headers: { Authorization: `Bearer ${founderSession.token}` },
       });
       if (res.status === 401) {
-        onFounderLogout();
+        setSessionWarning(true);
         return;
       }
       if (!res.ok) return;
+      setSessionWarning(false);
       const data = (await res.json()) as FounderOverviewResponse;
       setOverview(data);
       setSelectedRoomId((current) => {
@@ -141,7 +143,7 @@ export function FounderConsoleView({
     } finally {
       setLoading(false);
     }
-  }, [founderSession.token, onFounderLogout]);
+  }, [founderSession.token]);
 
   const [actionFeedback, setActionFeedback] = useState<{
     kind: 'success' | 'error';
@@ -182,7 +184,7 @@ export function FounderConsoleView({
           const data = JSON.parse(event.data);
           if (data.type === 'pong') return;
           if (data.type === 'monitor:unauthorized') {
-            onFounderLogout();
+            setSessionWarning(true);
             return;
           }
           if (data.type === 'monitor:refresh') {
@@ -280,7 +282,7 @@ export function FounderConsoleView({
         monitorWsRef.current = null;
       }
     };
-  }, [fetchOverview, founderSession.token, onFounderLogout]);
+  }, [fetchOverview, founderSession.token]);
 
   // Fetch initial chat history when selecting a room
   useEffect(() => {
@@ -295,7 +297,7 @@ export function FounderConsoleView({
     })
       .then((r) => {
         if (r.status === 401) {
-          onFounderLogout();
+          setSessionWarning(true);
           return null;
         }
         return r.ok ? r.json() : null;
@@ -310,7 +312,7 @@ export function FounderConsoleView({
     return () => {
       cancelled = true;
     };
-  }, [selectedRoomId, founderSession.token, onFounderLogout, setRoomMessages]);
+  }, [selectedRoomId, founderSession.token, setRoomMessages]);
 
   const handleEnterRoom = useCallback(
     (targetRoomId: string, promptConnect = true) => {
@@ -344,7 +346,11 @@ export function FounderConsoleView({
         body: JSON.stringify({ status, consultantName: activeFounder }),
       });
       if (res.status === 401) {
-        onFounderLogout();
+        setSessionWarning(true);
+        setActionFeedback({
+          kind: 'error',
+          text: 'Sinkronisasi sesi Founder perlu diperbarui. Klik Keluar Founder jika ingin masuk ulang.',
+        });
         return;
       }
       const data = await res.json().catch(() => ({}));
@@ -455,7 +461,8 @@ export function FounderConsoleView({
         headers: { Authorization: `Bearer ${founderSession.token}` },
       });
       if (res.status === 401) {
-        onFounderLogout();
+        setSessionWarning(true);
+        setExcelFeedback('Sinkronisasi sesi Founder perlu diperbarui untuk mengunduh Excel.');
         return;
       }
       if (!res.ok) {
@@ -547,6 +554,30 @@ export function FounderConsoleView({
           </button>
         </div>
       </div>
+
+      {sessionWarning && (
+        <div className="rounded-xl border border-amber-500/45 bg-amber-100/90 dark:bg-amber-950/55 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs font-semibold text-amber-950 dark:text-amber-100">
+          <span>
+            Sesi Founder tetap tersimpan di perangkat ini, namun sinkronisasi ke server perlu diperbarui.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={fetchOverview}
+              className="rounded-lg border border-amber-700/30 dark:border-amber-300/30 bg-white/80 dark:bg-amber-900/50 px-3 py-1.5 cursor-pointer"
+            >
+              Coba Hubungkan Ulang
+            </button>
+            <button
+              type="button"
+              onClick={onFounderLogout}
+              className="rounded-lg bg-red-600 hover:bg-red-700 px-3 py-1.5 text-white cursor-pointer"
+            >
+              Keluar Founder
+            </button>
+          </div>
+        </div>
+      )}
 
       {liveAlert && (
         <div className="rounded-xl border-2 border-[#5eaf73] bg-[#5eaf73]/15 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs font-semibold text-[#00072d] dark:text-white">

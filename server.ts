@@ -124,7 +124,7 @@ function signFounderToken(founderName: string, roleTitle: string): string {
 }
 
 function verifySignedFounderToken(token: string): FounderSessionRecord | null {
-  if (!token.startsWith('fndr.')) return null;
+  if (!token.startsWith('fndr.') || isTokenRevoked(token)) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [, payload, sig] = parts;
@@ -168,6 +168,7 @@ interface DatabaseSchema {
   authActivities: AuthActivityRecord[];
   passwordResets: PasswordResetRecord[];
   paymentLogs: PaymentLogRecord[];
+  revokedTokenHashes?: string[];
 }
 
 function ensureDataDir() {
@@ -191,6 +192,7 @@ function loadDb(): DatabaseSchema {
       authActivities: [],
       passwordResets: [],
       paymentLogs: [],
+      revokedTokenHashes: [],
     };
     fs.writeFileSync(DB_PATH, JSON.stringify(initial, null, 2), 'utf-8');
     return initial;
@@ -210,6 +212,9 @@ function loadDb(): DatabaseSchema {
       authActivities: parsed.authActivities ?? [],
       passwordResets: parsed.passwordResets ?? [],
       paymentLogs: parsed.paymentLogs ?? [],
+      revokedTokenHashes: Array.isArray(parsed.revokedTokenHashes)
+        ? parsed.revokedTokenHashes.slice(-500)
+        : [],
     };
 
     // Backfill registration history for existing accounts that predate authActivities
@@ -257,6 +262,7 @@ function loadDb(): DatabaseSchema {
       authActivities: [],
       passwordResets: [],
       paymentLogs: [],
+      revokedTokenHashes: [],
     };
   }
 }
@@ -596,8 +602,34 @@ function signUserToken(user: StoredUser): string {
 
 const revokedUserTokens = new Set<string>();
 
+function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function isTokenRevoked(token: string): boolean {
+  if (!token) return true;
+  if (revokedUserTokens.has(token)) return true;
+  const tokenHash = hashSessionToken(token);
+  return Boolean(db.revokedTokenHashes?.includes(tokenHash));
+}
+
+function revokeTokenPersisted(token: string) {
+  if (!token) return;
+  revokedUserTokens.add(token);
+  const tokenHash = hashSessionToken(token);
+  if (!Array.isArray(db.revokedTokenHashes)) {
+    db.revokedTokenHashes = [];
+  }
+  if (!db.revokedTokenHashes.includes(tokenHash)) {
+    db.revokedTokenHashes.push(tokenHash);
+    if (db.revokedTokenHashes.length > 500) {
+      db.revokedTokenHashes = db.revokedTokenHashes.slice(-500);
+    }
+  }
+}
+
 function verifySignedUserToken(token: string): StoredUser | null {
-  if (!token.startsWith('usr.') || revokedUserTokens.has(token)) return null;
+  if (!token.startsWith('usr.') || isTokenRevoked(token)) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [, payload, sig] = parts;
@@ -773,7 +805,7 @@ function getConsultationQuota(user: StoredUser) {
 }
 
 function findUserByToken(token: string): StoredUser | null {
-  if (!token || revokedUserTokens.has(token)) return null;
+  if (!token || isTokenRevoked(token)) return null;
   const session = db.sessions.find((s) => s.token === token);
   if (session) {
     return db.users.find((u) => u.id === session.userId) ?? null;
@@ -789,7 +821,7 @@ function getAuthUser(req: express.Request): StoredUser | null {
 }
 
 function findFounderByToken(token: string): FounderSessionRecord | null {
-  if (!token) return null;
+  if (!token || isTokenRevoked(token)) return null;
   const stored = db.founderSessions.find((s) => s.token === token);
   if (stored) return stored;
   return verifySignedFounderToken(token);
@@ -1046,7 +1078,7 @@ app.post('/api/auth/logout', (req, res) => {
   if (authHeader?.startsWith('Bearer ')) {
     const token = authHeader.slice(7).trim();
     const user = findUserByToken(token);
-    revokedUserTokens.add(token);
+    revokeTokenPersisted(token);
     db.sessions = db.sessions.filter((s) => s.token !== token);
     if (user) {
       recordAuthActivity({
@@ -1973,6 +2005,7 @@ app.post('/api/founder/logout', (req, res) => {
   const authHeader = req.headers.authorization;
   if (authHeader?.startsWith('Bearer ')) {
     const token = authHeader.slice(7).trim();
+    revokeTokenPersisted(token);
     db.founderSessions = db.founderSessions.filter((s) => s.token !== token);
     saveDb();
   }

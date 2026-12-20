@@ -138,13 +138,60 @@ export default function App() {
       return false;
     }
   });
-  const [founderSession, setFounderSession] = useState<FounderSession | null>(null);
-  const [foundersInitialTab, setFoundersInitialTab] = useState<'profile' | 'console'>('profile');
-  const [transactions, setTransactions] = useState<Transaction[]>([]);
-  const [adjustments, setAdjustments] = useState<BookkeepingAdjustments>({
-    depreciation: 0,
-    accruedExpense: 0,
+  const [founderSession, setFounderSession] = useState<FounderSession | null>(() => {
+    try {
+      const saved = localStorage.getItem('cuanrapi_founder_session');
+      if (saved) {
+        const parsed = JSON.parse(saved) as FounderSession;
+        if (parsed?.token && parsed?.founderName) return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
   });
+  const [foundersInitialTab, setFoundersInitialTab] = useState<'profile' | 'console'>(() => {
+    try {
+      const saved = localStorage.getItem('cuanrapi_founder_session');
+      return saved ? 'console' : 'profile';
+    } catch {
+      return 'profile';
+    }
+  });
+  const [transactions, setTransactions] = useState<Transaction[]>(() => {
+    try {
+      const savedToken = localStorage.getItem('cuanrapi_token');
+      const savedUserRaw = localStorage.getItem('cuanrapi_user');
+      if (!savedToken || !savedUserRaw) return [];
+      const parsedUser = JSON.parse(savedUserRaw) as UserProfile;
+      if (!parsedUser?.id) return [];
+      const cachedTxs = localStorage.getItem(`cuanrapi_tx_cache_${parsedUser.id}`);
+      const parsedTxs = cachedTxs ? JSON.parse(cachedTxs) : [];
+      return Array.isArray(parsedTxs) ? sortTransactionsNewest(parsedTxs) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [adjustments, setAdjustments] = useState<BookkeepingAdjustments>(() => {
+    try {
+      const savedToken = localStorage.getItem('cuanrapi_token');
+      const savedUserRaw = localStorage.getItem('cuanrapi_user');
+      if (!savedToken || !savedUserRaw) return { depreciation: 0, accruedExpense: 0 };
+      const parsedUser = JSON.parse(savedUserRaw) as UserProfile;
+      if (!parsedUser?.id) return { depreciation: 0, accruedExpense: 0 };
+      const cachedAdj = localStorage.getItem(`cuanrapi_adj_cache_${parsedUser.id}`);
+      if (!cachedAdj) return { depreciation: 0, accruedExpense: 0 };
+      const parsedAdj = JSON.parse(cachedAdj) as Partial<BookkeepingAdjustments>;
+      return {
+        depreciation: Number(parsedAdj?.depreciation) || 0,
+        accruedExpense: Number(parsedAdj?.accruedExpense) || 0,
+      };
+    } catch {
+      return { depreciation: 0, accruedExpense: 0 };
+    }
+  });
+  const [sessionNeedsReconnect, setSessionNeedsReconnect] = useState(false);
+  const [reconnectingSession, setReconnectingSession] = useState(false);
   const [showTour, setShowTour] = useState(false);
   const [globalAccAlert, setGlobalAccAlert] = useState<Appointment | null>(null);
 
@@ -209,11 +256,31 @@ export default function App() {
     }
   }, [bookkeepingTab]);
 
+  // Persist user's transactions & adjustments locally per account so data stays visible on device
+  useEffect(() => {
+    if (!user?.id) return;
+    try {
+      localStorage.setItem(`cuanrapi_tx_cache_${user.id}`, JSON.stringify(transactions));
+    } catch {
+      // Ignore storage error
+    }
+  }, [user?.id, transactions]);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    try {
+      localStorage.setItem(`cuanrapi_adj_cache_${user.id}`, JSON.stringify(adjustments));
+    } catch {
+      // Ignore storage error
+    }
+  }, [user?.id, adjustments]);
+
   const applyUserProfile = (nextUser: UserProfile | null, nextToken?: string) => {
     setUser(nextUser);
     try {
       if (nextUser) {
         localStorage.setItem('cuanrapi_user', JSON.stringify(nextUser));
+        setSessionNeedsReconnect(false);
       } else {
         localStorage.removeItem('cuanrapi_user');
       }
@@ -228,23 +295,29 @@ export default function App() {
 
   const refreshActiveProfile = async (): Promise<UserProfile | null> => {
     if (!token) return null;
+    setReconnectingSession(true);
     try {
       const res = await fetch('/api/auth/me', {
         headers: { Authorization: `Bearer ${token}` },
         cache: 'no-store',
       });
       if (res.status === 401) {
+        // Never auto-logout: keep account saved on device and surface a reconnect notice
+        setSessionNeedsReconnect(true);
         return null;
       }
       if (!res.ok) return null;
       const data = await res.json().catch(() => null);
       if (data?.user) {
         applyUserProfile(data.user as UserProfile);
+        setSessionNeedsReconnect(false);
         return data.user as UserProfile;
       }
       return null;
     } catch {
       return null;
+    } finally {
+      setReconnectingSession(false);
     }
   };
 
@@ -273,24 +346,14 @@ export default function App() {
       }
     },
     onSessionInvalid: () => {
-      setToken(null);
-      applyUserProfile(null);
-      setTransactions([]);
-      setAdjustments({ depreciation: 0, accruedExpense: 0 });
-      try {
-        localStorage.removeItem('cuanrapi_token');
-      } catch {
-        // Ignore
-      }
+      // Never automatically log out or wipe device storage — only explicit Logout clears the account
+      setSessionNeedsReconnect(true);
     },
   });
 
-  // Restore session and load transactions & adjustments (only clear session on explicit 401)
+  // Restore session and load transactions & adjustments (NEVER auto-logout on error/401)
   useEffect(() => {
     if (!token) {
-      setUser(null);
-      setTransactions([]);
-      setAdjustments({ depreciation: 0, accruedExpense: 0 });
       setAuthLoading(false);
       return;
     }
@@ -299,6 +362,7 @@ export default function App() {
 
     fetch('/api/auth/me', {
       headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
     })
       .then(async (res) => {
         if (res.status === 401) {
@@ -311,15 +375,18 @@ export default function App() {
       })
       .then((data) => {
         if (cancelled || !data?.user) return;
+        setSessionNeedsReconnect(false);
         applyUserProfile(data.user as UserProfile);
         return Promise.all([
           fetch('/api/transactions', {
             headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
           })
             .then((r) => (r.ok ? r.json().catch(() => null) : null))
             .catch(() => null),
           fetch('/api/bookkeeping/adjustments', {
             headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
           })
             .then((r) => (r.ok ? r.json().catch(() => null) : null))
             .catch(() => null),
@@ -336,15 +403,8 @@ export default function App() {
       .catch((err: unknown) => {
         if (cancelled) return;
         if (err instanceof Error && err.message === 'unauthorized') {
-          setToken(null);
-          applyUserProfile(null);
-          setTransactions([]);
-          setAdjustments({ depreciation: 0, accruedExpense: 0 });
-          try {
-            localStorage.removeItem('cuanrapi_token');
-          } catch {
-            // Ignore
-          }
+          // Keep saved account & cached data on device until user clicks Logout
+          setSessionNeedsReconnect(true);
         }
       })
       .finally(() => {
@@ -358,7 +418,7 @@ export default function App() {
     };
   }, [token]);
 
-  // Restore dedicated Founder session if saved
+  // Restore dedicated Founder session if saved (NEVER auto-logout on transient error/401)
   useEffect(() => {
     let savedFounderToken: string | null = null;
     try {
@@ -370,24 +430,27 @@ export default function App() {
 
     fetch('/api/founder/me', {
       headers: { Authorization: `Bearer ${savedFounderToken}` },
+      cache: 'no-store',
     })
-      .then((res) => (res.ok ? res.json() : Promise.reject()))
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data?.founderName) {
-          setFounderSession({
+          const nextSession: FounderSession = {
             token: savedFounderToken as string,
             founderName: data.founderName,
             roleTitle: data.roleTitle,
-          });
+          };
+          setFounderSession(nextSession);
           setFoundersInitialTab('console');
+          try {
+            localStorage.setItem('cuanrapi_founder_session', JSON.stringify(nextSession));
+          } catch {
+            // Ignore
+          }
         }
       })
       .catch(() => {
-        try {
-          localStorage.removeItem('cuanrapi_founder_token');
-        } catch {
-          // Ignore
-        }
+        // Keep Founder session stored on device until user explicitly clicks Keluar Founder
       });
   }, []);
 
@@ -396,13 +459,12 @@ export default function App() {
     profile: UserProfile,
     isNewRegistration?: boolean
   ) => {
-    setToken(newToken);
-    applyUserProfile(profile);
-    try {
-      localStorage.setItem('cuanrapi_token', newToken);
-    } catch {
-      // Ignore
+    if (user?.id && user.id !== profile.id) {
+      setTransactions([]);
+      setAdjustments({ depreciation: 0, accruedExpense: 0 });
     }
+    setSessionNeedsReconnect(false);
+    applyUserProfile(profile, newToken);
     setBookkeepingTab('overview');
     setActivePage('bookkeeping');
     if (isNewRegistration || !profile.hasCompletedTour) {
@@ -411,8 +473,10 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    const previousUserId = user?.id;
     setProfileMenuOpen(false);
     setMobileMenuOpen(false);
+    setSessionNeedsReconnect(false);
     if (token) {
       await fetch('/api/auth/logout', {
         method: 'POST',
@@ -425,6 +489,10 @@ export default function App() {
     setAdjustments({ depreciation: 0, accruedExpense: 0 });
     try {
       localStorage.removeItem('cuanrapi_token');
+      if (previousUserId) {
+        localStorage.removeItem(`cuanrapi_tx_cache_${previousUserId}`);
+        localStorage.removeItem(`cuanrapi_adj_cache_${previousUserId}`);
+      }
     } catch {
       // Ignore
     }
@@ -436,6 +504,7 @@ export default function App() {
     setFoundersInitialTab('console');
     try {
       localStorage.setItem('cuanrapi_founder_token', session.token);
+      localStorage.setItem('cuanrapi_founder_session', JSON.stringify(session));
     } catch {
       // Ignore
     }
@@ -454,6 +523,7 @@ export default function App() {
     setFoundersInitialTab('profile');
     try {
       localStorage.removeItem('cuanrapi_founder_token');
+      localStorage.removeItem('cuanrapi_founder_session');
     } catch {
       // Ignore
     }
@@ -468,7 +538,7 @@ export default function App() {
           headers: { Authorization: `Bearer ${token}` },
         });
         const data = await res.json();
-        if (res.ok && data.user) setUser(data.user);
+        if (res.ok && data.user) applyUserProfile(data.user as UserProfile);
       } catch {
         // Ignore
       }
@@ -680,6 +750,7 @@ export default function App() {
 
             {/* User Profile Dropdown (Biodata + Financial Reports + Logout) */}
             {user ? (
+              <>
               <div ref={profileMenuRef} className="relative">
                 <button
                   type="button"
@@ -804,11 +875,14 @@ export default function App() {
                     </div>
 
                     {/* Logout */}
-                    <div className="p-3 bg-[#dbe7ff]/60 dark:bg-[#00072d]/45">
+                    <div className="p-3 bg-[#dbe7ff]/60 dark:bg-[#00072d]/45 space-y-2">
+                      <p className="text-[11px] text-center text-[#051650]/75 dark:text-[#eef3ff]/70">
+                        Akun tersimpan di perangkat ini hingga Anda klik {t.nav.logout}.
+                      </p>
                       <button
                         type="button"
                         onClick={handleLogout}
-                        className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0a2472] hover:bg-[#123499] dark:bg-[#1f47b2] py-2 text-xs font-bold text-white transition-colors cursor-pointer"
+                        className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-red-600 hover:bg-red-700 py-2 text-xs font-bold text-white transition-colors cursor-pointer"
                       >
                         <LogOut className="h-3.5 w-3.5" />
                         <span>{t.nav.logout}</span>
@@ -817,6 +891,17 @@ export default function App() {
                   </div>
                 )}
               </div>
+              <button
+                type="button"
+                onClick={handleLogout}
+                title={t.nav.logout}
+                aria-label={t.nav.logout}
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-xl border border-red-400/50 bg-red-500/15 hover:bg-red-600 px-2.5 py-2 text-xs font-bold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span className="hidden xl:inline">{t.nav.logout}</span>
+              </button>
+            </>
             ) : (
               <button
                 type="button"
@@ -885,6 +970,14 @@ export default function App() {
                     {t.nav.reportBalance}
                   </button>
                 </div>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="mt-1 w-full inline-flex items-center justify-center gap-2 rounded-xl bg-red-600 hover:bg-red-700 py-2 text-xs font-bold text-white transition-colors cursor-pointer"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>{t.nav.logout}</span>
+                </button>
               </div>
             )}
 
@@ -915,6 +1008,41 @@ export default function App() {
           </div>
         )}
       </header>
+
+      {/* Non-destructive reconnect banner when server session needs resync (NEVER auto-logs out) */}
+      {user && sessionNeedsReconnect && (
+        <div className="no-print border-b border-amber-500/40 bg-amber-100/90 dark:bg-amber-950/60 px-4 py-2.5">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 text-xs font-semibold text-amber-950 dark:text-amber-100">
+            <span>
+              Akun <strong>{user.companyName}</strong> tetap tersimpan di perangkat ini, namun sinkronisasi sesi ke server perlu diperbarui.
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={reconnectingSession}
+                onClick={() => void refreshActiveProfile()}
+                className="rounded-lg border border-amber-700/30 dark:border-amber-300/30 bg-white/80 dark:bg-amber-900/50 px-3 py-1 cursor-pointer disabled:opacity-60"
+              >
+                {reconnectingSession ? 'Menyinkronkan...' : 'Coba Sinkron Ulang'}
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('auth')}
+                className="rounded-lg bg-[#0a2472] px-3 py-1 text-white cursor-pointer"
+              >
+                Masuk Ulang
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="rounded-lg bg-red-600 hover:bg-red-700 px-3 py-1 text-white cursor-pointer"
+              >
+                {t.nav.logout}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Global Cross-Device Founder ACC Live Notification Banner */}
       {globalAccAlert && (
